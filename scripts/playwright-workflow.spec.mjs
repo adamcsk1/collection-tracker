@@ -29,11 +29,26 @@ const listTests = (...filters) => {
 };
 
 describe('Playwright CI workflow', () => {
+  it.each(['chromium', 'firefox'])('requires a successful %s matrix under its branch protection name', (browser) => {
+    const suites = workflow.jobs[browser];
+    expect(suites.needs).toBe('prepare');
+    expect(suites.strategy.matrix.browser).toEqual([browser]);
+    expect(workflow.jobs[`${browser}-check`]).toMatchObject({
+      name: `Playwright (${browser})`,
+      needs: browser,
+      if: 'always()',
+      steps: [{ run: `test "\${{ needs.${browser}.result }}" = success` }],
+    });
+  });
+
   it('assigns every test exactly once and keeps health contrast with accessibility', () => {
+    const { chromium, firefox } = workflow.jobs;
+    expect(firefox.strategy.matrix.suite).toEqual(chromium.strategy.matrix.suite);
+    expect(firefox.steps).toEqual(chromium.steps);
     const selection = workflow.env.ACCESSIBILITY_TESTS;
     const all = listTests();
     const accessibility = listTests('--grep', selection);
-    const functional = workflow.jobs.playwright.strategy.matrix.suite
+    const functional = chromium.strategy.matrix.suite
       .filter((suite) => suite.shard)
       .flatMap((suite) => listTests('--grep-invert', selection, `--shard=${suite.shard}`));
     const selected = [...accessibility, ...functional].map((test) => test.id);
