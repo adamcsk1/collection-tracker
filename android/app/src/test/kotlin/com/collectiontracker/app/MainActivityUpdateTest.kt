@@ -52,6 +52,13 @@ class MainActivityUpdateTest {
     return controller!!.get()
   }
 
+  @Test fun instanceUrlsOptOutOfAutofill() {
+    val activity = launch()
+    for (input in listOf(R.id.pageUrlInput, R.id.apiUrlInput)) {
+      assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO, activity.findViewById<View>(input).importantForAutofill)
+    }
+  }
+
   @Test fun settingsOnConfigurationScreenDefaultToOptOut() {
     val activity = launch()
     val settingsButton = activity.findViewById<ImageButton>(R.id.nativeSettingsButton)

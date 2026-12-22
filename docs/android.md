@@ -9,7 +9,7 @@ The Android project is a thin WebView wrapper around a deployed Collection Track
 - Prompts for the page URL and API URL on first run.
 - Shows the native **App settings** bar only on the URL configuration screen. WebView and error screens have no settings bar or reserved space.
 - Can optionally trust invalid HTTPS certificates for private self-hosted instances.
-- Stores both values locally on the device.
+- Stores the URLs and certificate trust setting locally. Android cloud backups and device-to-device transfers exclude all app data, including WebView sessions. Set up the wrapper again on a new device.
 - On Android 17 and newer, requests the Nearby devices permission (`ACCESS_LOCAL_NETWORK`) before loading an instance. This applies to all configured URLs because DNS names and separate API hosts can resolve to local-network addresses. WebView uses the app's permission; older Android versions do not prompt.
 - If permission is denied, displays an explanation with Retry and App permissions buttons. If Android stops prompting, allow Nearby devices in the app's system permissions, return to the app, and tap Retry.
 - Injects runtime config into the loaded page as `window.COLLECTION_TRACKER_CONFIG` and `localStorage.CT.ApiUrl`.
