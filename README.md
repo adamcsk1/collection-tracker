@@ -60,7 +60,7 @@ npm start
 
 Common workspace commands:
 
-See [Collection E2E](docs/collection-e2e.md) for browser installation, including the temporary patched Firefox build.
+See [Collection E2E](docs/collection-e2e.md) for Chromium and Firefox installation.
 
 ```powershell
 npm run build

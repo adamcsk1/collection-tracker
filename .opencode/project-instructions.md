@@ -153,10 +153,8 @@ Always follow the existing test style in the file being tested.
 
 E2E tests live in `apps/collection-e2e/src/` and run against the Docker test container on port `2999`. The `.opencode/agents/testing.md` agent file contains the full Playwright conventions.
 
-Firefox temporarily uses build 1578 through the exact `playwright-firefox-patched` package alias and an `executablePath`
-override. Install it with `node node_modules/playwright-firefox-patched/cli.js install firefox`; CI uses the same CLI
-with `--with-deps`. Remove this override once stable Playwright includes the fix for upstream issue #43967. See
-`docs/collection-e2e.md`. Chromium and the test runner retain their existing versions.
+Install both browsers with `npx playwright install chromium firefox`. CI installs each browser with `--with-deps`.
+See `docs/collection-e2e.md`.
 
 ## Release Publication
 

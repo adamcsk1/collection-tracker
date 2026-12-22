@@ -82,12 +82,7 @@ jobs:
         run: docker load --input "$RUNNER_TEMP/playwright-images.tar.gz"
 
       - name: Install Playwright browser
-        run: |
-          if [ "${{ matrix.browser }}" = "firefox" ]; then
-            node node_modules/playwright-firefox-patched/cli.js install --with-deps firefox
-          else
-            npx playwright install --with-deps chromium
-          fi
+        run: npx playwright install --with-deps ${{ matrix.browser }}
 
       - name: Seed and start isolated test instance
         run: |

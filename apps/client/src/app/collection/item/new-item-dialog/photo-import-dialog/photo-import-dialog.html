@@ -69,8 +69,7 @@
       @for (row of state.rows(); track row.id; let index = $index) {
         <li class="review-row" data-test-id="photo-import-row">
           <div class="row-heading">
-            <strong>{{ row.title }}</strong
-            ><span role="status" data-test-id="photo-import-row-status"
+            <strong>{{ row.title }}</strong><span role="status" data-test-id="photo-import-row-status"
               ><span class="visually-hidden">{{ row.title }}: </span>{{ translations.statuses()[row.status] }}</span
             >
           </div>
