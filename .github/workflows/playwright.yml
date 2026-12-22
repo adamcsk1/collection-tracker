@@ -46,7 +46,7 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  playwright:
+  chromium:
     name: Playwright (${{ matrix.browser }}, ${{ matrix.suite.name }})
     needs: prepare
     runs-on: ubuntu-latest
@@ -54,15 +54,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, firefox]
-        suite:
+        browser: [chromium]
+        suite: &suites
           - name: accessibility
             shard: ''
           - name: functional-1
             shard: '1/2'
           - name: functional-2
             shard: '2/2'
-    steps:
+    steps: &run-suites
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -118,3 +118,31 @@ jobs:
           name: playwright-results-${{ matrix.browser }}-${{ matrix.suite.name }}
           path: apps/collection-e2e/playwright-results
           if-no-files-found: ignore
+
+  firefox:
+    name: Playwright (${{ matrix.browser }}, ${{ matrix.suite.name }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox]
+        suite: *suites
+    steps: *run-suites
+
+  chromium-check:
+    name: Playwright (chromium)
+    needs: chromium
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.chromium.result }}" = success
+
+  firefox-check:
+    name: Playwright (firefox)
+    needs: firefox
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.firefox.result }}" = success

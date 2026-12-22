@@ -50,6 +50,8 @@ npm run playwright:ui
   complementary selection. Result artifacts include the browser and suite name. Increase the functional matrix entries
   and their `shard` denominators together if more parallelism is needed. Image transfer and runner availability affect
   the actual speedup.
+- Branch protection requires `Playwright (chromium)` and `Playwright (firefox)`. Each check passes only when that
+  browser's accessibility job and all its functional shards succeed.
 - `aria-reflection.spec.ts` checks page-world and locator-world reads to guard against the Firefox crash tracked in
   [Playwright #43967](https://github.com/microsoft/playwright/issues/43967).
 - Playwright uses `http://localhost:2999` as its base URL and `data-test-id` as its test ID attribute.
