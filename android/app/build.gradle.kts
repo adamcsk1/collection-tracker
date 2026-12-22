@@ -86,11 +86,11 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
-  implementation("androidx.core:core-ktx:1.19.1")
+  implementation("androidx.core:core-ktx:1.20.0")
   implementation("androidx.appcompat:appcompat:1.8.0")
   implementation("com.google.android.material:material:1.14.0")
   testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.4.21")
-  testImplementation("org.json:json:20260814")
+  testImplementation("org.json:json:20261213")
   testImplementation("org.robolectric:robolectric:4.18.1")
   androidTestImplementation("androidx.test:runner:1.7.0")
   androidTestImplementation("junit:junit:4.13.2")
