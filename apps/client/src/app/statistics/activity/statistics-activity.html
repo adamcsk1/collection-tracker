@@ -33,8 +33,7 @@
         [attr.aria-pressed]="store.state.selected() === card.status"
         (click)="select(card.status)"
       >
-        <span class="stat-value">{{ card.count }}</span
-        ><span>{{ card.label }}</span>
+        <span class="stat-value">{{ card.count }}</span><span>{{ card.label }}</span>
       </button>
     }
   </div>

@@ -1,5 +1,4 @@
 import { defineConfig } from '@playwright/test';
-import { firefox as patchedFirefox } from 'playwright-firefox-patched';
 
 export default defineConfig({
   testDir: './src/e2e',
@@ -21,10 +20,6 @@ export default defineConfig({
   },
   projects: [
     { name: 'chromium', use: { browserName: 'chromium' } },
-    // Remove the Firefox-only override once stable Playwright includes the fix for #43967.
-    {
-      name: 'firefox',
-      use: { browserName: 'firefox', launchOptions: { executablePath: patchedFirefox.executablePath() } },
-    },
+    { name: 'firefox', use: { browserName: 'firefox' } },
   ],
 });

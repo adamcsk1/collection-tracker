@@ -11,8 +11,7 @@
     ) {
       <li>
         <button type="button" data-test-id="statistics-item" (click)="open(item)">
-          <strong>{{ item.title }}</strong
-          ><span>{{ translations.media()[item.contentType] }}</span>
+          <strong>{{ item.title }}</strong><span>{{ translations.media()[item.contentType] }}</span>
           @if (item.watchedAt) {
             <time [attr.datetime]="item.watchedAt">{{ item.watchedAt.slice(0, 10) | date: 'mediumDate' }}</time>
           } @else if (item.progressCurrent !== null && item.progressCurrent !== undefined) {

@@ -18,8 +18,7 @@
         data-test-id="statistics-summary-all"
         (click)="choose({}, translations.total())"
       >
-        <span class="stat-value">{{ data.summary.total }}</span
-        ><span>{{ translations.total() }}</span>
+        <span class="stat-value">{{ data.summary.total }}</span><span>{{ translations.total() }}</span>
       </button>
       <button
         type="button"
@@ -27,8 +26,7 @@
         data-test-id="statistics-summary-favorites"
         (click)="choose({ favorite: true }, translations.favorites())"
       >
-        <span class="stat-value">{{ data.summary.favorites }}</span
-        ><span>{{ translations.favorites() }}</span>
+        <span class="stat-value">{{ data.summary.favorites }}</span><span>{{ translations.favorites() }}</span>
       </button>
     </div>
     <div class="charts-grid">
