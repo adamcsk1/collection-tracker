@@ -328,7 +328,8 @@ it('blocks writes on legacy servers and never retries missing scoped routes as b
   }
 });
 
-it('discovers and successfully invokes every OpenAPI operation over stdio against a disposable Tracker', async () => {
+// Hundreds of sequential calls and large backup round trips share one disposable Tracker and one timeout.
+it('discovers and successfully invokes every OpenAPI operation over stdio', { timeout: 120_000 }, async () => {
   vi.stubEnv('JWT_SECRET', 'mcp-contract-test-jwt');
   vi.stubEnv('COOKIE_SECRET', 'mcp-contract-test-cookies');
   vi.stubEnv('SALT', 'mcp-contract-test-salt');
