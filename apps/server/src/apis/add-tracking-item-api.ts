@@ -1,34 +1,28 @@
 import { API_PREFIX } from '@shared/constants/api-const';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import { TrackingApiResponseModel } from '@shared/models/api-model';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
 import {
-  findCollectionItemByCanonicalItemId,
-  findCollectionItemByExternalId,
+  copyItemToTracking,
+  findCollectionItemByExternalIdOrCanonicalItemId,
 } from '../core/database/repositories/collection';
-import { resolveCanonicalItemId } from '../core/database/repositories/external-item-identity-repository';
-import { copyBookToCompletedByExternalId } from '../core/database/repositories/tracking-book-repository';
-import {
-  copyAlbumToCompletedByExternalId,
-  copyAlbumToTrackingByExternalId,
-} from '../core/database/repositories/tracking-music-repository';
-import { copyMovieToCompletedByExternalId } from '../core/database/repositories/tracking-movie-repository';
 import { canAccessShare } from '../core/database/repositories/share-repository';
-import { copySeriesToTrackingByExternalId } from '../core/database/repositories/tracking-series-repository';
-import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
-import { findUserByShareCode } from '../core/database/repositories/user-repository';
-import { tryFetchSeriesSeasonMetadata } from '../core/external-metadata/series-season-metadata';
+import { resolveCollectionOwner } from '../core/utils/collection-item-share-target-util';
+import { completeTrackingSeries, initializeCreatedTrackingSeries } from '../core/utils/tracking-series-target-util';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
-import { parseListType } from '../core/utils/query-parse-util';
+import { isValidCollectionIdentity } from '../core/utils/collection-item-util';
+import { parseBoolean, parseListType } from '../core/utils/query-parse-util';
 
 export const register = (app: FastifyInstance): void => {
   const handler = withErrorHandler(async (request, response) => {
     const { externalIdentitySource, externalIdentityId } = request.params as Record<string, string>;
     const query = (request.query ?? {}) as Record<string, unknown>;
-    if (!isExternalItemIdentitySourceName(externalIdentitySource)) return response.code(400).send();
-    const sourceListType = parseListType(query.sourceListType) ?? 'library';
+    if (!isValidCollectionIdentity(externalIdentitySource, externalIdentityId)) return response.code(400).send();
+    const sourceListType = query.sourceListType === undefined ? 'library' : parseListType(query.sourceListType);
+    const completeSeries =
+      typeof query.completeSeries === 'boolean' ? query.completeSeries : parseBoolean(query.completeSeries);
+    if (query.completeSeries !== undefined && completeSeries === undefined) return response.code(400).send();
     if (
       sourceListType !== 'up-next' &&
       sourceListType !== 'library' &&
@@ -39,17 +33,17 @@ export const register = (app: FastifyInstance): void => {
     }
 
     const db = getDatabase();
-    const ownerHash =
-      typeof query.ownerShareCode === 'string'
-        ? findUserByShareCode(db, query.ownerShareCode)?.username_hash
-        : request.usernameHash;
-    if (!ownerHash) return response.code(404).send();
+    const ownerHash = resolveCollectionOwner(db, request.usernameHash, query.ownerShareCode);
+    if (typeof ownerHash === 'number') return response.code(ownerHash).send();
 
-    const moveFromUpNext = sourceListType === 'up-next';
-    const canonicalItemId = resolveCanonicalItemId(db, ownerHash, externalIdentitySource, externalIdentityId);
-    const sourceRow =
-      findCollectionItemByCanonicalItemId(db, ownerHash, canonicalItemId, sourceListType) ??
-      findCollectionItemByExternalId(db, ownerHash, externalIdentitySource, externalIdentityId, sourceListType);
+    const moveFromUpNext = sourceListType === 'up-next' && ownerHash === request.usernameHash;
+    const sourceRow = findCollectionItemByExternalIdOrCanonicalItemId(
+      db,
+      ownerHash,
+      externalIdentitySource,
+      externalIdentityId,
+      sourceListType
+    );
     if (!sourceRow) return response.code(404).send();
 
     if (
@@ -65,65 +59,29 @@ export const register = (app: FastifyInstance): void => {
     ) {
       return response.code(403).send();
     }
-    if (moveFromUpNext && ownerHash !== request.usernameHash) return response.code(403).send();
-
     const markCompleted = query.markCompleted === true || query.markCompleted === 'true';
-    const item =
-      sourceRow.content_type === 'movie'
-        ? copyMovieToCompletedByExternalId(
-            db,
-            request.usernameHash,
-            ownerHash,
-            externalIdentitySource,
-            externalIdentityId,
-            sourceListType,
-            moveFromUpNext
-          )
-        : sourceRow.content_type === 'book' && markCompleted
-          ? copyBookToCompletedByExternalId(
-              db,
-              request.usernameHash,
-              ownerHash,
-              externalIdentitySource,
-              externalIdentityId,
-              sourceListType,
-              moveFromUpNext
-            )
-          : sourceRow.content_type === 'album'
-            ? (markCompleted ? copyAlbumToCompletedByExternalId : copyAlbumToTrackingByExternalId)(
-                db,
-                request.usernameHash,
-                ownerHash,
-                externalIdentitySource,
-                externalIdentityId,
-                sourceListType,
-                moveFromUpNext
-              )
-            : copySeriesToTrackingByExternalId(
-                db,
-                request.usernameHash,
-                ownerHash,
-                externalIdentitySource,
-                externalIdentityId,
-                sourceListType,
-                moveFromUpNext
-              );
-    if (!item) return response.code(404).send();
-
-    if (item.contentType === 'series') {
-      const seasons = await tryFetchSeriesSeasonMetadata(item.externalProvider, item.externalItemId);
-      if (seasons.length) {
-        replaceTrackingSeasonsByExternalId(
-          db,
-          request.usernameHash,
-          item.externalProvider,
-          item.externalItemId,
-          seasons
-        );
-      }
+    if (completeSeries && (sourceListType !== 'library' || sourceRow.content_type !== 'series'))
+      return response.code(400).send();
+    const copied = copyItemToTracking(db, request.usernameHash, sourceRow, markCompleted, moveFromUpNext);
+    if (!copied) return response.code(409).send();
+    if (completeSeries) {
+      const { externalProvider, externalItemId } = copied.item;
+      const result = await completeTrackingSeries(
+        db,
+        request.usernameHash,
+        undefined,
+        externalProvider,
+        externalItemId
+      );
+      if (typeof result === 'number') return response.code(result).send();
+      return response.send({ item: result.item });
     }
-
-    const result: TrackingApiResponseModel = { item };
+    const result: TrackingApiResponseModel = {
+      item:
+        copied.created && copied.item.contentType === 'series'
+          ? await initializeCreatedTrackingSeries(db, request.usernameHash, request.usernameHash, copied.item)
+          : copied.item,
+    };
     response.send(result);
   });
 

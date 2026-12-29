@@ -34,6 +34,15 @@ describe('query-parse-util', () => {
     expect(parseFilters(query)).toMatchObject({ activityYear: 2026, activityStatus: 'completed', activityMonth: 12 });
   });
   describe('parseList', () => {
+    it('preserves literal commas only for the explicit repeated format', () => {
+      const filters = { tags: ['#red,blue', '#green'], genres: 'Pop, Rock' };
+      expect(parseFilters(filters)).toMatchObject({ tags: ['#red', 'blue', '#green'], genres: ['Pop', 'Rock'] });
+      expect(parseFilters({ ...filters, listFormat: 'repeated' })).toMatchObject({
+        tags: filters.tags,
+        genres: [filters.genres],
+      });
+    });
+
     it('returns undefined for non-string non-array values', () => {
       expect(parseList(undefined)).toBeUndefined();
       expect(parseList(null)).toBeUndefined();
@@ -197,6 +206,8 @@ describe('query-parse-util', () => {
     it.each([
       { search: ['matrix'] },
       { tags: ['drama', 42] },
+      { listFormat: 'other' },
+      { listFormat: ['repeated'] },
       { genres: false },
       { tagMode: 'some' },
       { type: 'podcast' },
@@ -209,7 +220,7 @@ describe('query-parse-util', () => {
       { orderDirection: 'sideways' },
       { cursor: ['cursor'] },
       { cursor: '' },
-      { cursor: 'x'.repeat(4097) },
+      { cursor: 'x'.repeat(9217) },
       { limit: '1.5' },
     ])('rejects malformed known query value %j', (query) => {
       expect(isCollectionItemsQueryValid(query)).toBe(false);

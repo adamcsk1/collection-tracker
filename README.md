@@ -24,6 +24,7 @@ The project is open to contributions, feedback, and suggestions that improve usa
 - `apps/health`: server health status dashboard — memory, CPU, disk, load, and frontend status
 - `apps/login`: authentication-only application for sign-up and sign-in
 - `apps/server`: API, authentication, and SQLite persistence
+- `apps/mcp`: [local stdio MCP server](./docs/mcp.md) with one tool per REST API operation
 - `apps/metadata-provider`: OMDb, Open Library, MusicBrainz, and replacement metadata adapters
 - `apps/dev-proxy`: single-origin development gateway on `http://localhost:4200`
 - `apps/collection-e2e`: Playwright smoke-test project
@@ -57,6 +58,24 @@ npm start
 - client: `http://localhost:4200/client/`
 - health: `http://localhost:4200/health/`
 - API: `http://localhost:4200/api/v1/`
+
+To connect an MCP client, run `npm run build:mcp` and configure the client to launch `node` with the absolute path to
+`dist/apps/mcp/bootstrap.cjs`. It uses the development API by default. See [MCP setup](./docs/mcp.md) for access tokens,
+remote instances, and example calls. Deploy matching Tracker and MCP versions. MCP checks the server's
+[write contract](./docs/mcp.md#write-compatibility) before changing data. Never retry a failed
+[scoped tracking delete](./docs/server.md#tags-and-tracking) with a broader delete.
+Write contract v4 supports copying a library series as completed in one `addTrackingItemByExternalId` call with
+`completeSeries: true`. Individual completion undo, manual season changes and episode replacements require the
+current tracker hash. [Read the saved data](./docs/mcp.md#calling-tools) before editing and after any conflict.
+For [duplicate checks with aliases](./docs/server.md#duplicate-checks), use the read-only `itemExistsByIdentities`
+tool or `POST /api/v1/collection-items/exists` to keep long identities out of the URL.
+For [collection search](./docs/server.md#collection-search), the browser and MCP `searchItems` automatically
+switch to read-only `POST /api/v1/collection-items/search` (`searchItemsByFilters`) when the encoded URL exceeds
+8,000 characters. The same cursor works across both methods.
+
+Every REST API change must keep [OpenAPI](./apps/server/public/server-api.yaml) and the MCP tools in sync. Follow the
+[API change checklist](./docs/mcp.md#keeping-mcp-in-sync-with-the-rest-api) and run `npm run nx -- run mcp:test`
+before merging. Renaming an `operationId` breaks the corresponding MCP tool name.
 
 Common workspace commands:
 

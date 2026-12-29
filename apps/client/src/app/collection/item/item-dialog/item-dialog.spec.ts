@@ -9,10 +9,10 @@ import { ApiService } from '@services/api/api-service';
 import { apiStateToken, initialApiState } from '@services/api/api-store';
 import { ConfirmService } from '@services/confirm-service';
 import { PortalService } from '@services/portal-service';
-import { CollectionItemApiModel } from '@shared/models/api-model';
+import { CollectionItemApiModel, CollectionItemsPageModel } from '@shared/models/api-model';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
 import { NgxSimpleSignalStoreService, provideStore } from 'ngx-simple-signal-store';
-import { of, throwError } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { initialMainState, mainStateToken } from '../../../main/main-store';
 import { initialSharesState, sharesStateToken, type SharesState } from '../../../shares/shares-store';
@@ -112,7 +112,6 @@ describe('ItemDialog', () => {
     addCompletedItemByExternalId: ReturnType<typeof vi.fn>;
     addTrackingItemByExternalId: ReturnType<typeof vi.fn>;
     deleteCompletedItemByExternalId: ReturnType<typeof vi.fn>;
-    collectionItemExists: ReturnType<typeof vi.fn>;
     getMatchedItems: ReturnType<typeof vi.fn>;
   };
   let toastState: NgxSimpleSignalStoreService<ToastState>;
@@ -133,8 +132,10 @@ describe('ItemDialog', () => {
     api = {
       deleteByExternalId: vi.fn(() => of(undefined)),
       updateByExternalId: vi.fn(() => of({ item: buildApiItem() })),
-      getTrackingSeasonsByExternalId: vi.fn(() => of({ seasons: [] })),
-      getTrackingCompletedEpisodesByExternalId: vi.fn(() => of({ completedEpisodes: [], lastCompletedEpisode: null })),
+      getTrackingSeasonsByExternalId: vi.fn(() => of({ seasons: [], item: { hash: 'testhash' } })),
+      getTrackingCompletedEpisodesByExternalId: vi.fn(() =>
+        of({ completedEpisodes: [], lastCompletedEpisode: null, item: { hash: 'testhash' } })
+      ),
       updateTrackingCompletedEpisodesByExternalId: vi.fn(() =>
         of({
           completedEpisodes: [],
@@ -169,7 +170,6 @@ describe('ItemDialog', () => {
         of({ item: buildApiItem({ listType: 'tracking', tags: [SERIES_TAG] }) })
       ),
       deleteCompletedItemByExternalId: vi.fn(() => of(undefined)),
-      collectionItemExists: vi.fn(() => of({ exists: false })),
       getMatchedItems: vi.fn(() => of({ items: [], page: { limit: 1, hasMore: false, nextCursor: null } })),
     };
     translate = { translate: vi.fn((key: string) => key) };
@@ -697,7 +697,11 @@ describe('ItemDialog', () => {
 
   it('loads watched episodes on init for tracking items', () => {
     api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({ completedEpisodes: [{ season: 1, episode: 2 }], lastCompletedEpisode: { season: 1, episode: 2 } })
+      of({
+        completedEpisodes: [{ season: 1, episode: 2 }],
+        lastCompletedEpisode: { season: 1, episode: 2 },
+        item: { hash: 'testhash' },
+      })
     );
     fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'tracking', tags: [SERIES_TAG] }));
     fixture.detectChanges();
@@ -732,12 +736,33 @@ describe('ItemDialog', () => {
       expect.any(Function),
       expect.objectContaining({
         imdbId: 'tt1234567',
+        externalProvider: 'omdb',
+        externalItemId: 'tt1234567',
         itemTitle: 'Test Movie',
         canUpdate: true,
         saved: expect.any(Function),
       })
     );
   });
+
+  it.each(['catalog/123', `catalog/${'日'.repeat(504)}`])(
+    'passes the primary OMDb identity to both tracking dialogs without an IMDb ID (case %#)',
+    (externalItemId) => {
+      fixture.componentRef.setInput(
+        'collectionItem',
+        buildItem({ listType: 'tracking', tags: [SERIES_TAG], IMDbId: undefined, externalItemId })
+      );
+      fixture.detectChanges();
+
+      component['onManageSeriesMetadata']();
+      component['onManageCompletedEpisodes']();
+
+      expect(portal.openStacked).toHaveBeenCalledTimes(2);
+      for (const [, inputs] of portal.openStacked.mock.calls) {
+        expect(inputs).toMatchObject({ externalProvider: 'omdb', externalItemId });
+      }
+    }
+  );
 
   it('threads shared owner code to tracking management dialogs', () => {
     sharesState.setState('incoming', [
@@ -784,9 +809,9 @@ describe('ItemDialog', () => {
     fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'tracking', tags: [SERIES_TAG] }));
     fixture.detectChanges();
     component['seriesSeasons'].set([{ season: 1, episodes: 2 }]);
-    component['seriesSeasonsLoaded'].set(true);
+    component['seriesSeasonsHash'].set('loaded');
     component['completedEpisodes'].set([{ season: 1, episode: 1 }]);
-    component['completedEpisodesLoaded'].set(true);
+    component['completedEpisodesHash'].set('loaded');
 
     expect(component['allEpisodesCompleted']()).toBe(false);
 
@@ -796,15 +821,17 @@ describe('ItemDialog', () => {
     ]);
 
     expect(component['allEpisodesCompleted']()).toBe(true);
+    component['completedEpisodesHash'].set('different');
+    expect(component['allEpisodesCompleted']()).toBe(false);
   });
 
   it('does not report all episodes completed without season metadata', () => {
     fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'tracking', tags: [SERIES_TAG] }));
     fixture.detectChanges();
     component['seriesSeasons'].set([]);
-    component['seriesSeasonsLoaded'].set(true);
+    component['seriesSeasonsHash'].set('loaded');
     component['completedEpisodes'].set([{ season: 1, episode: 1 }]);
-    component['completedEpisodesLoaded'].set(true);
+    component['completedEpisodesHash'].set('loaded');
 
     expect(component['allEpisodesCompleted']()).toBe(false);
   });
@@ -820,19 +847,146 @@ describe('ItemDialog', () => {
   });
 
   it('opens the manual series metadata dialog', () => {
+    api.getTrackingSeasonsByExternalId.mockReturnValue(
+      of({ seasons: [{ season: 1, episodes: 2 }], item: { hash: 'read-hash' } })
+    );
     fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'tracking', tags: [SERIES_TAG] }));
     fixture.detectChanges();
-    component['seriesSeasons'].set([{ season: 1, episodes: 2 }]);
+    component.ngOnInit();
 
     component['onManageSeriesMetadata']();
 
     expect(portal.openStacked).toHaveBeenCalledWith(SeriesSeasonMetadataDialog, {
       imdbId: 'tt1234567',
+      externalProvider: 'omdb',
+      externalItemId: 'tt1234567',
       itemTitle: 'Test Movie',
       canUpdate: true,
+      initialHash: 'read-hash',
       initialSeasons: [{ season: 1, episodes: 2 }],
       saved: expect.any(Function),
     });
+  });
+
+  it('waits for the saved seasons before opening the manual editor', async () => {
+    const seasons = [
+      { season: 1, episodes: 3 },
+      { season: 2, episodes: 4 },
+    ];
+    const initial = new Subject<{ seasons: typeof seasons; item: { hash: string } }>();
+    api.getTrackingSeasonsByExternalId.mockReturnValue(initial);
+    fixture.componentRef.setInput(
+      'collectionItem',
+      buildItem({ contentType: 'series', listType: 'tracking', IMDbId: undefined, externalItemId: 'catalog/123' })
+    );
+    await fixture.whenStable();
+    component.ngOnInit();
+    component['onManageSeriesMetadata']();
+    expect(api.getTrackingSeasonsByExternalId).toHaveBeenCalledOnce();
+    expect(portal.openStacked).not.toHaveBeenCalled();
+
+    initial.next({ seasons, item: { hash: 'loaded' } });
+    component['onManageSeriesMetadata']();
+    expect(portal.openStacked).toHaveBeenCalledExactlyOnceWith(
+      SeriesSeasonMetadataDialog,
+      expect.objectContaining({ initialSeasons: seasons, initialHash: 'loaded' })
+    );
+  });
+
+  it('retries failed season reads without treating a failure as an empty season list', async () => {
+    const retry = new Subject<{ seasons: { season: number; episodes: number }[]; item: { hash: string } }>();
+    api.getTrackingSeasonsByExternalId
+      .mockReturnValueOnce(throwError(() => new Error('Unavailable')))
+      .mockReturnValueOnce(retry);
+    fixture.componentRef.setInput('collectionItem', buildItem({ contentType: 'series', listType: 'tracking' }));
+    await fixture.whenStable();
+    component.ngOnInit();
+    component['onManageSeriesMetadata']();
+    component['onManageSeriesMetadata']();
+    expect(api.getTrackingSeasonsByExternalId).toHaveBeenCalledTimes(2);
+    expect(portal.openStacked).not.toHaveBeenCalled();
+
+    const seasons = [{ season: 1, episodes: 3 }];
+    retry.next({ seasons, item: { hash: 'retried' } });
+    expect(portal.openStacked).toHaveBeenCalledExactlyOnceWith(
+      SeriesSeasonMetadataDialog,
+      expect.objectContaining({ initialSeasons: seasons, initialHash: 'retried' })
+    );
+  });
+
+  it.each(['success', 'failure'])('keeps the saved episode revision after a late initial read: %s', async (outcome) => {
+    const item = buildItem({ contentType: 'series', listType: 'tracking' });
+    const seasons = [{ season: 1, episodes: 3, titles: ['Pilot'] }];
+    const initialSeasons = new Subject<{ seasons: typeof seasons; item: CollectionItemModel }>();
+    const initialProgress = new Subject<{
+      completedEpisodes: { season: number; episode: number }[];
+      item: CollectionItemModel;
+    }>();
+    api.getTrackingSeasonsByExternalId.mockReturnValue(initialSeasons);
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(initialProgress);
+    fixture.componentRef.setInput('collectionItem', item);
+    await fixture.whenStable();
+    component.ngOnInit();
+    component['onManageCompletedEpisodes']();
+    const inputs = portal.openStacked.mock.calls[0][1];
+    inputs.saved([{ season: 1, episode: 3 }], { ...item, hash: 'saved' }, seasons);
+    initialSeasons.next({ seasons: [], item });
+    if (outcome === 'success') initialProgress.next({ completedEpisodes: [], item });
+    else initialProgress.error(new Error('Unavailable'));
+
+    component['onManageSeriesMetadata']();
+    expect(portal.openStacked.mock.calls[1][1].initialSeasons).toEqual(seasons);
+    expect(portal.openStacked.mock.calls[1][1].initialHash).toBe('saved');
+    expect(component['episodeProgressText']()).toBe('S01E03');
+    expect(component['completedEpisodesHash']()).toBe('saved');
+    expect(component.collectionItem().hash).toBe('saved');
+  });
+
+  it('uses the progress returned by provider refresh instead of assigning the new hash to cached episodes', async () => {
+    const item = buildItem({ contentType: 'series', listType: 'tracking' });
+    const seasons = [{ season: 1, episodes: 2 }];
+    api.getTrackingSeasonsByExternalId.mockReturnValue(of({ seasons, item }));
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(
+      of({ completedEpisodes: [{ season: 1, episode: 1 }], item })
+    );
+    fixture.componentRef.setInput('collectionItem', item);
+    await fixture.whenStable();
+    component.ngOnInit();
+    expect(component['episodeProgressText']()).toBe('S01E01');
+    component['onManageSeriesMetadata']();
+    const editor = portal.openStacked.mock.calls[0][1];
+    editor.saved(seasons, { ...item, hash: 'refreshed' }, [{ season: 1, episode: 2 }]);
+    expect(component['episodeProgressText']()).toBe('S01E02');
+    expect(component['completedEpisodesHash']()).toBe('refreshed');
+    editor.saved(seasons, { ...item, hash: 'cleared' }, []);
+    expect(component['completedEpisodes']()).toEqual([]);
+    expect(component['completedEpisodesHash']()).toBe('cleared');
+  });
+
+  it.each(['before', 'after'])('prunes progress loaded %s a season reduction in the item dialog', async (timing) => {
+    const item = buildItem({ contentType: 'series', listType: 'tracking' });
+    const progress = {
+      item,
+      completedEpisodes: [
+        { season: 1, episode: 1 },
+        { season: 1, episode: 3 },
+      ],
+    };
+    const initialProgress = new Subject<typeof progress>();
+    api.getTrackingCompletedEpisodesByExternalId
+      .mockReturnValueOnce(initialProgress)
+      .mockReturnValue(of({ completedEpisodes: [progress.completedEpisodes[0]], item: { ...item, hash: 'reduced' } }));
+    fixture.componentRef.setInput('collectionItem', item);
+    await fixture.whenStable();
+    component.ngOnInit();
+    component['onManageSeriesMetadata']();
+    if (timing === 'before') initialProgress.next(progress);
+    portal.openStacked.mock.calls[0][1].saved([{ season: 1, episodes: 1 }], { ...item, hash: 'reduced' });
+    if (timing === 'after') initialProgress.next(progress);
+
+    expect(component['episodeProgressText']()).toBe('S01E01');
+    expect(component.collectionItem().hash).toBe('reduced');
+    expect(component['completedEpisodesHash']()).toBe('reduced');
   });
 
   it('deletes an item after confirmation', () => {
@@ -854,7 +1008,7 @@ describe('ItemDialog', () => {
     expect(collectionService.triggerReload).toHaveBeenCalled();
     expect(portal.closeAll).toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -1020,12 +1174,21 @@ describe('ItemDialog', () => {
     );
   });
 
-  it('saves edited content type', async () => {
+  it('reloads tracker state for the saved content type and ignores the earlier lookup', async () => {
+    const pending = new Subject<CollectionItemsPageModel>();
+    api.getMatchedItems.mockReturnValueOnce(pending);
+    component.ngOnInit();
+    const tracker = buildApiItem({ listType: 'tracking', contentType: 'series' });
+    api.getMatchedItems.mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }));
+    api.updateByExternalId.mockReturnValueOnce(of({ item: buildApiItem({ contentType: 'series' }) }));
     confirm.open.mockReturnValue(of(true));
     component['form'].contentType().value.set('series');
 
     await component['onSaveChanges']();
+    pending.error(new Error('stale request'));
 
+    expect(component['trackingItem']()).toEqual(tracker);
+    expect(toastState.state.message()).toBe('Toast.EditItem');
     expect(api.updateByExternalId).toHaveBeenCalledWith(
       'omdb',
       'tt1234567',
@@ -1084,6 +1247,26 @@ describe('ItemDialog', () => {
 
     expect(confirm.open).not.toHaveBeenCalled();
     expect(api.updateByExternalId).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { field: 'title', value: 'Renamed', genre: ['Drama, Film', 'Életrajz'], tags: ['#movie night', '#screen,blue'] },
+    { field: 'genreText', value: 'Drama, Comedy', genre: ['Drama', 'Comedy'], tags: ['#movie night', '#screen,blue'] },
+    { field: 'tagsText', value: '#new #other', genre: ['Drama, Film', 'Életrajz'], tags: ['#new', '#other'] },
+  ] as const)('only parses changed lists when editing $field', async ({ field, value, genre, tags }) => {
+    const item = buildItem({ genre: ['Drama, Film', 'Életrajz'], tags: ['#movie night', '#screen,blue'] });
+    fixture.componentRef.setInput('collectionItem', item);
+    component.ngOnInit();
+    component['onEdit']();
+    component['form'][field]().value.set(value);
+
+    await component['onSaveChanges']();
+
+    expect(api.updateByExternalId.mock.calls[0][2]).toMatchObject({
+      title: field === 'title' ? value : item.title,
+      genre,
+      tags,
+    });
   });
 
   it('preserves favorite when saving regular edits', async () => {
@@ -1160,6 +1343,8 @@ describe('ItemDialog', () => {
 
   it('extracts IMDb id from URL when saving edited identity', async () => {
     confirm.open.mockReturnValue(of(true));
+    const updated = buildApiItem({ IMDbId: 'tt7654321', externalItemId: 'tt7654321' });
+    api.updateByExternalId.mockReturnValue(of({ item: updated }));
     fixture.componentRef.setInput(
       'collectionItem',
       buildItem({
@@ -1175,6 +1360,9 @@ describe('ItemDialog', () => {
 
     await component['onSaveChanges']();
 
+    expect(api.getMatchedItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ identities: [{ source: 'omdb', id: 'tt7654321' }] })
+    );
     expect(api.updateByExternalId).toHaveBeenCalledWith(
       'omdb',
       'tt1234567',
@@ -1385,6 +1573,8 @@ describe('ItemDialog', () => {
     await component['onMarkAsFinished']();
 
     expect(api.addCompletedItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', undefined, undefined);
+    expect(component['inTracking']()).toBe(true);
+    expect(component['trackingItem']()?.hash).toBe('newhash');
     expect(collectionService.addCollectionItem).toHaveBeenCalledWith(
       expect.objectContaining({ listType: 'tracking' }),
       true
@@ -1419,6 +1609,7 @@ describe('ItemDialog', () => {
 
   it('moves watch later movie items to tracking', async () => {
     const spinnerSetState = vi.spyOn(spinnerLoadingState, 'setState');
+    sharesState.setState('userShareCode', 'own-code');
     fixture.componentRef.setInput(
       'collectionItem',
       buildItem({ listType: 'up-next', ownerShareCode: 'own-code', tags: [MOVIE_TAG] })
@@ -1428,7 +1619,8 @@ describe('ItemDialog', () => {
 
     await component['onMoveToFinished']();
 
-    expect(api.addCompletedItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', undefined, 'up-next');
+    expect(component['translations'].moveToFinished()).toBe('MoveToFinished');
+    expect(api.addCompletedItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', 'own-code', 'up-next');
     expect(collectionService.addCollectionItem).toHaveBeenCalledWith(
       expect.objectContaining({ listType: 'tracking' }),
       true
@@ -1438,13 +1630,13 @@ describe('ItemDialog', () => {
       'own-code',
       'up-next'
     );
-    expect(component['finishedExists']()).toBe(true);
-    expect(component['finishedHash']()).toBe('newhash');
+    expect(component['inFinished']()).toBe(true);
+    expect(component['trackingItem']()?.hash).toBe('newhash');
     expect(spinnerSetState).toHaveBeenCalledWith('show', true);
     expect(spinnerSetState).toHaveBeenCalledWith('show', false);
     expect(portal.closeAll).toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -1452,6 +1644,7 @@ describe('ItemDialog', () => {
 
   it('moves watch later series items to tracking', async () => {
     const spinnerSetState = vi.spyOn(spinnerLoadingState, 'setState');
+    sharesState.setState('userShareCode', 'own-code');
     fixture.componentRef.setInput(
       'collectionItem',
       buildItem({ listType: 'up-next', ownerShareCode: 'own-code', tags: [SERIES_TAG] })
@@ -1461,7 +1654,8 @@ describe('ItemDialog', () => {
 
     await component['onMoveToTracking']();
 
-    expect(api.addTrackingItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', 'up-next');
+    expect(component['translations'].moveToTracking()).toBe('MoveToTracking');
+    expect(api.addTrackingItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', 'up-next', 'own-code');
     expect(collectionService.addCollectionItem).toHaveBeenCalledWith(
       expect.objectContaining({ listType: 'tracking' }),
       true
@@ -1471,17 +1665,46 @@ describe('ItemDialog', () => {
       'own-code',
       'up-next'
     );
-    expect(component['trackingExists']()).toBe(true);
-    expect(component['trackingHash']()).toBe('newhash');
+    expect(component['inTracking']()).toBe(true);
+    expect(component['trackingItem']()?.hash).toBe('newhash');
     expect(spinnerSetState).toHaveBeenCalledWith('show', true);
     expect(spinnerSetState).toHaveBeenCalledWith('show', false);
     expect(portal.closeAll).toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
   });
+
+  it.each(['movie', 'series'] as const)(
+    'copies a shared Up Next %s without removing its source',
+    async (contentType) => {
+      sharesState.setState('userShareCode', 'own-code');
+      fixture.componentRef.setInput(
+        'collectionItem',
+        buildItem({ contentType, listType: 'up-next', ownerShareCode: 'owner-code' })
+      );
+      await fixture.whenStable();
+
+      if (contentType === 'movie') {
+        expect(component['translations'].moveToFinished()).toBe('CopyToTrackingAsCompleted');
+        await component['onMoveToFinished']();
+        expect(api.addCompletedItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', 'owner-code', 'up-next');
+      } else {
+        expect(component['translations'].moveToTracking()).toBe('CopyToTracking');
+        await component['onMoveToTracking']();
+        expect(api.addTrackingItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', 'up-next', 'owner-code');
+      }
+
+      expect(collectionService.addCollectionItem).toHaveBeenCalledWith(
+        expect.objectContaining({ ownerShareCode: 'own-code' }),
+        true
+      );
+      expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
+      expect(collectionService.triggerReload).toHaveBeenCalled();
+    }
+  );
 
   it('copies library series items to tracking without deleting the source', async () => {
     const spinnerSetState = vi.spyOn(spinnerLoadingState, 'setState');
@@ -1500,8 +1723,8 @@ describe('ItemDialog', () => {
       true
     );
     expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
-    expect(component['trackingExists']()).toBe(true);
-    expect(component['trackingHash']()).toBe('newhash');
+    expect(component['inTracking']()).toBe(true);
+    expect(component['trackingItem']()?.hash).toBe('newhash');
     expect(collectionService.triggerReload).toHaveBeenCalled();
     expect(spinnerSetState).toHaveBeenCalledWith('show', true);
     expect(spinnerSetState).toHaveBeenCalledWith('show', false);
@@ -1549,7 +1772,7 @@ describe('ItemDialog', () => {
     expect(api.addCompletedItemByExternalId).toHaveBeenCalledWith(
       'musicbrainz',
       '98e4d2ce-0a1b-4ead-8f9a-39c576f979b2',
-      undefined,
+      'own-code',
       'up-next'
     );
     expect(collectionService.deleteCollectionItem).toHaveBeenCalledWith(
@@ -1581,7 +1804,8 @@ describe('ItemDialog', () => {
     expect(api.addTrackingItemByExternalId).toHaveBeenCalledWith(
       'musicbrainz',
       '98e4d2ce-0a1b-4ead-8f9a-39c576f979b2',
-      'up-next'
+      'up-next',
+      'own-code'
     );
   });
 
@@ -1629,8 +1853,7 @@ describe('ItemDialog', () => {
 
     fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'library', tags: [SERIES_TAG] }));
     fixture.detectChanges();
-    component['trackingExists'].set(true);
-    component['trackingHash'].set('tracker-hash');
+    component['trackingItem'].set(buildApiItem({ listType: 'tracking', contentType: 'series' }));
     await component['onRemoveFromTracking']();
 
     expect(api.addTrackingItemByExternalId).not.toHaveBeenCalled();
@@ -1663,24 +1886,56 @@ describe('ItemDialog', () => {
 
   it('marks item as unwatched by removing the tracking item', async () => {
     const spinnerSetState = vi.spyOn(spinnerLoadingState, 'setState');
+    const tracker = buildApiItem({ listType: 'tracking', watched: true });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
     fixture.componentRef.setInput('collectionItem', buildItem({ watched: true, tags: [MOVIE_TAG, '#action'] }));
     fixture.detectChanges();
     component.ngOnInit();
 
     await component['onMarkAsUnfinished']();
 
-    expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567');
-    expect(collectionService.deleteCollectionItem).toHaveBeenCalledWith(
-      expect.objectContaining({ externalProvider: 'omdb', externalItemId: 'tt1234567' }),
-      undefined,
-      'tracking'
+    expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledWith(
+      'omdb',
+      'tt1234567',
+      tracker.hash,
+      expect.objectContaining({ listType: 'library' })
     );
+    expect(collectionService.deleteCollectionItem).toHaveBeenCalledWith(tracker, undefined, 'tracking');
+    expect(component['inTracking']()).toBe(false);
+    expect(component['trackingItem']()).toBeUndefined();
     expect(spinnerSetState).toHaveBeenCalledWith('show', true);
     expect(spinnerSetState).toHaveBeenCalledWith('show', false);
     expect(toastState.state.message()).toBe('Toast.EditItem');
   });
 
+  it('refreshes stale movie completion without removing an already unfinished tracker', async () => {
+    const tracker = buildApiItem({ listType: 'tracking', watched: false });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
+    fixture.componentRef.setInput('collectionItem', buildItem({ watched: true }));
+    await fixture.whenStable();
+
+    await component['onMarkAsUnfinished']();
+
+    expect(api.deleteCompletedItemByExternalId).not.toHaveBeenCalled();
+    expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
+    expect(component['finished']()).toBe(false);
+    expect(component['trackingItem']()).toEqual(tracker);
+  });
+
   it('marks book as unfinished by clearing completion on the tracking twin', async () => {
+    const tracker = buildApiItem({
+      listType: 'tracking',
+      contentType: 'book',
+      externalProvider: 'openlibrary',
+      externalItemId: '9780306406157',
+      progressCurrent: 23,
+      watched: true,
+    });
+    const unfinished = { ...tracker, watched: false, watchedAt: null, hash: 'after-undo' };
+    api.getMatchedItems
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValue(of({ items: [unfinished], page: { hasMore: false } }));
     fixture.componentRef.setInput(
       'collectionItem',
       buildItem({
@@ -1692,17 +1947,22 @@ describe('ItemDialog', () => {
         externalItemId: '9780306406157',
       })
     );
-    fixture.detectChanges();
     component.ngOnInit();
+    await fixture.whenStable();
 
     await component['onMarkAsUnfinished']();
 
-    expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledWith('openlibrary', '9780306406157');
+    expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledWith(
+      'openlibrary',
+      '9780306406157',
+      tracker.hash,
+      expect.objectContaining({ listType: 'books' })
+    );
     expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
     expect(collectionService.updateCollectionItem).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ listType: 'tracking', externalItemId: '9780306406157' }),
-      expect.objectContaining({ listType: 'tracking', watched: false, watchedAt: null }),
+      tracker,
+      unfinished,
       undefined,
       'tracking'
     );
@@ -1713,9 +1973,200 @@ describe('ItemDialog', () => {
       undefined,
       'books'
     );
+
+    confirm.open.mockReturnValue(of(true));
+    await component['onRemoveFromTracking']();
+    expect(api.deleteByExternalId).toHaveBeenCalledWith(
+      'openlibrary',
+      tracker.externalItemId,
+      unfinished.hash,
+      undefined,
+      'tracking',
+      component.collectionItem()
+    );
+  });
+
+  it('reloads instead of inventing a tracker hash if the lookup after undo fails', async () => {
+    const book = {
+      contentType: 'book',
+      externalProvider: 'openlibrary',
+      externalItemId: 'OL123W',
+      watched: true,
+    } as const;
+    const tracker = buildApiItem({ ...book, listType: 'tracking' });
+    fixture.componentRef.setInput('collectionItem', buildItem({ ...book, listType: 'books' }));
+    await fixture.whenStable();
+    api.getMatchedItems
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValueOnce(throwError(() => new Error('offline')));
+    component.ngOnInit();
+
+    await component['onMarkAsUnfinished']();
+
+    expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledOnce();
+    expect(collectionService.triggerReload).toHaveBeenCalledOnce();
+    expect(collectionService.updateCollectionItem).not.toHaveBeenCalled();
+    expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
+    expect(spinnerLoadingState.state.show()).toBe(false);
+  });
+
+  it('clears a shared work through the viewer’s tracked edition and keeps its progress', async () => {
+    const externalIds = [{ source: 'isbn' as const, id: '9780306406157' }];
+    const source = buildItem({
+      listType: 'books',
+      contentType: 'book',
+      externalProvider: 'openlibrary',
+      externalItemId: 'OL123W',
+      externalIds,
+      watched: true,
+      ownerShareCode: 'owner-code',
+    });
+    const tracker = buildApiItem({
+      listType: 'tracking',
+      contentType: 'book',
+      externalProvider: 'openlibrary',
+      externalItemId: '9780306406157',
+      progressCurrent: 11,
+      progressTotal: 99,
+      watched: true,
+      watchedAt: '2026-01-01',
+    });
+    const unfinished = { ...tracker, watched: false, watchedAt: null, hash: 'after-undo' };
+    api.getMatchedItems
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValue(of({ items: [unfinished], page: { hasMore: false } }));
+    fixture.componentRef.setInput('collectionItem', source);
+    component.ngOnInit();
+    await fixture.whenStable();
+
+    await component['onMarkAsUnfinished']();
+
+    expect(api.getMatchedItems).toHaveBeenCalledWith({
+      identities: [{ source: 'openlibrary', id: 'OL123W' }, ...externalIds],
+      limit: 1,
+      filters: { listType: 'tracking', shared: 'mine' },
+    });
+    expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledWith(
+      'openlibrary',
+      '9780306406157',
+      tracker.hash,
+      source
+    );
+    expect(collectionService.updateCollectionItem).toHaveBeenCalledWith(tracker, unfinished, undefined, 'tracking');
+    expect(component.collectionItem()).toEqual({ ...source, watched: false });
+    expect(component['trackingItem']()).toEqual(unfinished);
+  });
+
+  it.each([
+    { contentType: 'movie', hasMore: true },
+    { contentType: 'series', hasMore: false },
+  ] as const)(
+    'does not undo a conflicting shared match: $contentType, hasMore=$hasMore',
+    async ({ contentType, hasMore }) => {
+      fixture.componentRef.setInput('collectionItem', buildItem({ watched: true, ownerShareCode: 'owner-code' }));
+      api.getMatchedItems.mockReturnValue(
+        of({ items: [buildApiItem({ listType: 'tracking', contentType, watchedAt: '2026-01-01' })], page: { hasMore } })
+      );
+      await fixture.whenStable();
+
+      await component['onMarkAsUnfinished']();
+
+      expect(api.deleteCompletedItemByExternalId).not.toHaveBeenCalled();
+      expect(component['finished']()).toBe(true);
+      expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
+      expect(spinnerLoadingState.state.show()).toBe(false);
+    }
+  );
+
+  it('keeps the movie and its completion when the server finds a conflict outside Tracking', async () => {
+    const tracker = buildApiItem({ listType: 'tracking', externalItemId: 'tt1000011', watched: true });
+    const source = buildItem({
+      watched: true,
+      ownerShareCode: 'owner-code',
+      externalIds: [{ source: 'omdb', id: tracker.externalItemId }],
+    });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
+    api.deleteCompletedItemByExternalId.mockReturnValue(throwError(() => ({ status: 409 })));
+    fixture.componentRef.setInput('collectionItem', source);
+    component.ngOnInit();
+    await fixture.whenStable();
+
+    await component['onMarkAsUnfinished']();
+
+    expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledWith(
+      'omdb',
+      tracker.externalItemId,
+      tracker.hash,
+      source
+    );
+    expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
+    expect(collectionService.updateCollectionItem).not.toHaveBeenCalled();
+    expect(component['finished']()).toBe(true);
+    expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
+    expect(spinnerLoadingState.state.show()).toBe(false);
+  });
+
+  it('does not use a new match as the baseline while the initial tracker read is pending', async () => {
+    const tracker = buildApiItem({ listType: 'tracking', watched: true });
+    fixture.componentRef.setInput('collectionItem', buildItem({ watched: true }));
+    api.getMatchedItems
+      .mockReturnValueOnce(new Subject<CollectionItemsPageModel>())
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }));
+    component.ngOnInit();
+    await component['onMarkAsUnfinished']();
+    expect(api.deleteCompletedItemByExternalId).not.toHaveBeenCalled();
+    expect(component['finished']()).toBe(true);
+  });
+
+  it('refuses to clear a replacement tracker even if it is still completed', async () => {
+    const tracker = buildApiItem({ listType: 'tracking', watched: true });
+    fixture.componentRef.setInput('collectionItem', buildItem({ watched: true }));
+    api.getMatchedItems
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValueOnce(of({ items: [{ ...tracker, hash: 'replacement' }], page: { hasMore: false } }));
+    component.ngOnInit();
+    await component['onMarkAsUnfinished']();
+    expect(api.deleteCompletedItemByExternalId).not.toHaveBeenCalled();
+    expect(component['finished']()).toBe(true);
+    expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
+  });
+
+  it('reports a failed tracking lookup without clearing completion', async () => {
+    fixture.componentRef.setInput('collectionItem', buildItem({ watched: true }));
+    api.getMatchedItems.mockReturnValue(throwError(() => new Error('offline')));
+    await fixture.whenStable();
+
+    await component['onMarkAsUnfinished']();
+
+    expect(api.deleteCompletedItemByExternalId).not.toHaveBeenCalled();
+    expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
+    expect(spinnerLoadingState.state.show()).toBe(false);
+  });
+
+  it('ignores a tracking match when the dialog closed before the lookup finished', async () => {
+    fixture.componentRef.setInput('collectionItem', buildItem({ watched: true }));
+    const tracker = buildApiItem({ listType: 'tracking', watched: true });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
+    await fixture.whenStable();
+
+    const clearing = component['onMarkAsUnfinished']();
+    fixture.destroy();
+    await clearing;
+
+    expect(api.deleteCompletedItemByExternalId).not.toHaveBeenCalled();
+    expect(toastState.state.message()).toBe('');
   });
 
   it('marks album as unfinished by clearing completion on the tracking twin', async () => {
+    const tracker = buildApiItem({
+      listType: 'tracking',
+      contentType: 'album',
+      externalProvider: 'musicbrainz',
+      externalItemId: 'f509c5ff-ad54-4dde-b61e-24f750965835',
+      watched: true,
+    });
     fixture.componentRef.setInput(
       'collectionItem',
       buildItem({
@@ -1728,20 +2179,27 @@ describe('ItemDialog', () => {
         IMDbId: undefined,
       })
     );
-    fixture.detectChanges();
+    await fixture.whenStable();
+    const unfinished = { ...tracker, watched: false, watchedAt: null, hash: 'album-after-undo' };
+    api.getMatchedItems
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+      .mockReturnValue(of({ items: [unfinished], page: { hasMore: false } }));
     component.ngOnInit();
 
     await component['onMarkAsUnfinished']();
 
     expect(api.deleteCompletedItemByExternalId).toHaveBeenCalledWith(
       'musicbrainz',
-      'f509c5ff-ad54-4dde-b61e-24f750965835'
+      'f509c5ff-ad54-4dde-b61e-24f750965835',
+      tracker.hash,
+      expect.objectContaining({ listType: 'music' })
     );
     expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
     expect(collectionService.updateCollectionItem).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({ listType: 'tracking', externalItemId: 'f509c5ff-ad54-4dde-b61e-24f750965835' }),
-      expect.objectContaining({ listType: 'tracking', watched: false, watchedAt: null }),
+      unfinished,
       undefined,
       'tracking'
     );
@@ -1752,6 +2210,27 @@ describe('ItemDialog', () => {
       undefined,
       'music'
     );
+  });
+
+  it.each([true, false])('sets favorite to %s using saved metadata, not form values', async (favorite) => {
+    const item = buildItem({
+      favorite: !favorite,
+      genre: ['Drama, Film', 'Életrajz'],
+      tags: ['#movie night', '#screen,blue'],
+    });
+    fixture.componentRef.setInput('collectionItem', item);
+    component.ngOnInit();
+    component['form'].title().value.set('Unsaved title');
+
+    if (favorite) await component['onMarkAsFavorite']();
+    else await component['onRemoveFavorite']();
+
+    expect(api.updateByExternalId.mock.calls[0][2]).toMatchObject({
+      favorite,
+      title: item.title,
+      genre: item.genre,
+      tags: item.tags,
+    });
   });
 
   it('marks item as favorite and saves', async () => {
@@ -1863,41 +2342,120 @@ describe('ItemDialog', () => {
     fixture.detectChanges();
     component.ngOnInit();
 
-    expect(api.collectionItemExists).toHaveBeenCalledWith('omdb', 'tt1234567', undefined, 'tracking', externalIds);
+    expect(api.getMatchedItems).toHaveBeenLastCalledWith({
+      identities: [{ source: 'omdb', id: 'tt1234567' }, ...externalIds],
+      limit: 1,
+      filters: { listType: 'tracking', shared: 'mine' },
+    });
   });
 
-  it('loads tracking state for upNext movie on init', () => {
-    fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'up-next', tags: [MOVIE_TAG] }));
-    fixture.detectChanges();
+  it.each([
+    ['up-next', 'movie'],
+    ['up-next', 'series'],
+    ['library', 'movie'],
+    ['library', 'series'],
+  ] as const)('loads the viewer’s tracker for a %s %s on init', (listType, contentType) => {
+    const tracker = buildApiItem({ listType: 'tracking', contentType });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
+    fixture.componentRef.setInput('collectionItem', buildItem({ listType, contentType }));
+
     component.ngOnInit();
 
-    expect(api.collectionItemExists).toHaveBeenCalledWith('omdb', 'tt1234567', undefined, 'tracking', undefined);
+    expect(api.getMatchedItems).toHaveBeenLastCalledWith({
+      identities: [{ source: 'omdb', id: 'tt1234567' }],
+      limit: 1,
+      filters: { listType: 'tracking', shared: 'mine' },
+    });
+    expect(component['inTracking']()).toBe(true);
+    expect(component['trackingItem']()).toEqual(tracker);
   });
 
-  it('loads tracking state for upNext series on init', () => {
-    fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'up-next', tags: [SERIES_TAG] }));
-    fixture.detectChanges();
+  it('keeps a pending tracker lookup across a favorite change for the same series', async () => {
+    const matches = new Subject<CollectionItemsPageModel>();
+    const series = buildApiItem({ contentType: 'series' });
+    const tracker = buildApiItem({ contentType: 'series', listType: 'tracking' });
+    fixture.componentRef.setInput('collectionItem', series);
+    api.getMatchedItems.mockReturnValueOnce(matches);
+    api.updateByExternalId.mockReturnValueOnce(of({ item: { ...series, favorite: true } }));
     component.ngOnInit();
 
-    expect(api.collectionItemExists).toHaveBeenCalledWith('omdb', 'tt1234567', undefined, 'tracking', undefined);
+    await component['onMarkAsFavorite']();
+    matches.next({ items: [tracker], page: { hasMore: false, nextCursor: null, limit: 1 } });
+    matches.complete();
+
+    expect(component['favorite']()).toBe(true);
+    expect(component['trackingItem']()).toEqual(tracker);
   });
 
-  it('loads finished twin state for library movies on init', () => {
-    fixture.componentRef.setInput('collectionItem', buildItem({ tags: [MOVIE_TAG] }));
-    fixture.detectChanges();
+  it('does not overwrite a new tracker with the pending initial lookup', async () => {
+    const matches = new Subject<CollectionItemsPageModel>();
+    api.getMatchedItems.mockReturnValueOnce(matches);
+    fixture.componentRef.setInput('collectionItem', buildItem({ contentType: 'series' }));
     component.ngOnInit();
 
-    expect(api.collectionItemExists).toHaveBeenCalledWith('omdb', 'tt1234567', undefined, 'tracking', undefined);
-  });
-
-  it('computes inTracking true when API says tracking exists', () => {
-    api.collectionItemExists.mockReturnValue(of({ exists: true, hash: 'tracker-hash' }));
-    fixture.componentRef.setInput('collectionItem', buildItem({ tags: [SERIES_TAG] }));
-    fixture.detectChanges();
-    component.ngOnInit();
+    await component['onCopyToTracking']();
+    matches.next({ items: [], page: { hasMore: false, nextCursor: null, limit: 1 } });
+    matches.complete();
 
     expect(component['inTracking']()).toBe(true);
-    expect(component['trackingHash']()).toBe('tracker-hash');
+    expect(component['trackingItem']()?.hash).toBe('newhash');
+  });
+
+  it.each(['same', 'only-last', 'different', 'revised', 'more'])(
+    'checks every batch for a unique tracker: %s',
+    (match) => {
+      const tracker = buildApiItem({ listType: 'tracking' });
+      const externalIds = Array.from({ length: 6000 }, (_, index) => ({
+        source: 'omdb' as const,
+        id: `alias-${index}`,
+      }));
+      const last = { ...tracker };
+      if (match === 'different') last.externalItemId = 'other';
+      if (match === 'revised') last.hash = 'changed';
+      api.getMatchedItems
+        .mockClear()
+        .mockReturnValueOnce(of({ items: match === 'only-last' ? [] : [tracker], page: { hasMore: false } }))
+        .mockReturnValueOnce(of({ items: [last], page: { hasMore: match === 'more' } }));
+      fixture.componentRef.setInput('collectionItem', buildItem({ externalIds }));
+      component.ngOnInit();
+      expect(api.getMatchedItems.mock.calls.map(([request]) => request.identities.length)).toEqual([6000, 1]);
+      expect(api.getMatchedItems.mock.calls[1][0].identities).toEqual([externalIds.at(-1)]);
+      expect(component['trackingItem']()).toEqual(match === 'same' || match === 'only-last' ? tracker : undefined);
+    }
+  );
+
+  it('fits long UTF-8 identities into the proxy body limit without dropping aliases', () => {
+    const externalIds = Array.from({ length: 1500 }, (_, index) => ({
+      source: 'omdb' as const,
+      id: `${'語'.repeat(500)}${index}`,
+    }));
+    api.getMatchedItems.mockClear();
+    fixture.componentRef.setInput('collectionItem', buildItem({ externalIds }));
+    component.ngOnInit();
+    const requests = api.getMatchedItems.mock.calls.map(([request]) => request);
+    for (const request of requests)
+      expect(new TextEncoder().encode(JSON.stringify(request)).length).toBeLessThanOrEqual(1024 * 1024);
+    expect(requests.flatMap((request) => request.identities)).toEqual([
+      { source: 'omdb', id: 'tt1234567' },
+      ...externalIds,
+    ]);
+  });
+
+  it('does not present an ambiguous tracker as a removable match', () => {
+    const tracker = buildApiItem({ listType: 'tracking', contentType: 'series' });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: true } }));
+    fixture.componentRef.setInput('collectionItem', buildItem({ contentType: 'series' }));
+    component.ngOnInit();
+
+    expect(component['inTracking']()).toBe(false);
+  });
+
+  it('reports an initial tracking lookup failure without enabling removal', () => {
+    api.getMatchedItems.mockReturnValue(throwError(() => new Error('offline')));
+    component.ngOnInit();
+
+    expect(component['inTracking']()).toBe(false);
+    expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
   });
 
   it('computes inTracking false when API says tracking does not exist', () => {
@@ -1908,32 +2466,40 @@ describe('ItemDialog', () => {
     expect(component['inTracking']()).toBe(false);
   });
 
-  it('computes inFinished true when API says tracking exists', () => {
-    api.collectionItemExists.mockReturnValue(of({ exists: true, hash: 'movie-hash' }));
+  it.each([true, false])('uses actual tracker completion for the Up Next Finish action: %s', (watched) => {
+    const tracker = buildApiItem({ listType: 'tracking', watched });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
     fixture.componentRef.setInput('collectionItem', buildItem({ listType: 'up-next', tags: [MOVIE_TAG] }));
-    fixture.detectChanges();
     component.ngOnInit();
 
-    expect(component['inFinished']()).toBe(true);
-    expect(component['finishedHash']()).toBe('movie-hash');
+    expect(component['inFinished']()).toBe(watched);
+    expect(component['inTracking']()).toBe(true);
   });
 
-  it('removes from tracking after confirmation', () => {
+  it('removes from tracking after confirmation', async () => {
     const spinnerSetState = vi.spyOn(spinnerLoadingState, 'setState');
-    api.collectionItemExists.mockReturnValue(of({ exists: true, hash: 'tracker-hash' }));
+    const tracker = buildApiItem({ listType: 'tracking', contentType: 'series', hash: 'tracker-hash' });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
     fixture.componentRef.setInput('collectionItem', buildItem({ tags: [SERIES_TAG] }));
     fixture.detectChanges();
     component.ngOnInit();
     confirm.open.mockReturnValue(of(true));
 
-    component['onRemoveFromTracking']();
+    await component['onRemoveFromTracking']();
 
     expect(confirm.open).toHaveBeenCalledWith('Confirm.Delete', {
       destructive: true,
       confirmationText: 'Test Movie',
       actionLabel: 'DeleteFromTracking',
     });
-    expect(api.deleteByExternalId).toHaveBeenCalledWith('omdb', 'tt1234567', 'tracker-hash', undefined, 'tracking');
+    expect(api.deleteByExternalId).toHaveBeenCalledWith(
+      'omdb',
+      'tt1234567',
+      'tracker-hash',
+      undefined,
+      'tracking',
+      component.collectionItem()
+    );
     expect(collectionService.deleteCollectionItem).toHaveBeenCalledWith(
       expect.objectContaining({ externalProvider: 'omdb', externalItemId: 'tt1234567' }),
       undefined,
@@ -1943,27 +2509,135 @@ describe('ItemDialog', () => {
     expect(spinnerSetState).toHaveBeenCalledWith('show', true);
     expect(spinnerSetState).toHaveBeenCalledWith('show', false);
     expect(toastState.state.message()).toBe('Toast.DeleteItem');
-    expect(component['trackingExists']()).toBe(false);
-    expect(component['trackingHash']()).toBeUndefined();
+    expect(component['inTracking']()).toBe(false);
+    expect(component['trackingItem']()).toBeUndefined();
   });
 
-  it('does not remove from tracking when confirmation is declined', () => {
-    api.collectionItemExists.mockReturnValue(of({ exists: true, hash: 'tracker-hash' }));
+  it('keeps the tracker when the source becomes ambiguous during confirmation', async () => {
+    const tracker = buildApiItem({ listType: 'tracking', contentType: 'series' });
+    const source = buildItem({ contentType: 'series', ownerShareCode: 'owner-code' });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
+    fixture.componentRef.setInput('collectionItem', source);
+    component.ngOnInit();
+    const confirmation = new Subject<boolean>();
+    confirm.open.mockReturnValue(confirmation);
+    await component['onRemoveFromTracking']();
+    api.deleteByExternalId.mockReturnValue(throwError(() => ({ status: 409 })));
+    confirmation.next(true);
+    expect(api.deleteByExternalId).toHaveBeenCalledWith(
+      'omdb',
+      tracker.externalItemId,
+      tracker.hash,
+      undefined,
+      'tracking',
+      source
+    );
+    expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
+    expect(component['inTracking']()).toBe(true);
+    expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
+    expect(spinnerLoadingState.state.show()).toBe(false);
+  });
+
+  it('does not remove from tracking when confirmation is declined', async () => {
+    const tracker = buildApiItem({ listType: 'tracking', contentType: 'series', hash: 'tracker-hash' });
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
     fixture.componentRef.setInput('collectionItem', buildItem({ tags: [SERIES_TAG] }));
     fixture.detectChanges();
     component.ngOnInit();
     confirm.open.mockReturnValue(of(false));
 
-    component['onRemoveFromTracking']();
+    await component['onRemoveFromTracking']();
 
+    expect(confirm.open).toHaveBeenCalledOnce();
     expect(api.deleteByExternalId).not.toHaveBeenCalled();
     expect(collectionService.deleteCollectionItem).not.toHaveBeenCalled();
     expect(toastState.state.message()).toBe('');
   });
 
+  it('never offers to delete a tracked movie from an owned series with the same ID', async () => {
+    const movie = buildApiItem({ listType: 'tracking', contentType: 'movie' });
+    api.getMatchedItems.mockReturnValue(of({ items: [movie], page: { hasMore: false } }));
+    fixture.componentRef.setInput('collectionItem', buildItem({ contentType: 'series' }));
+    component.ngOnInit();
+    confirm.open.mockReturnValue(of(true));
+
+    await component['onRemoveFromTracking']();
+
+    expect(component['inTracking']()).toBe(false);
+    expect(confirm.open).not.toHaveBeenCalled();
+    expect(api.deleteByExternalId).not.toHaveBeenCalled();
+  });
+
+  it.each([{ hash: 'edited' }, { externalItemId: 'other-edition' }])(
+    'does not confirm deletion after the tracker changes: %j',
+    async (change) => {
+      const tracker = buildApiItem({ listType: 'tracking', contentType: 'series' });
+      api.getMatchedItems
+        .mockReturnValueOnce(of({ items: [tracker], page: { hasMore: false } }))
+        .mockReturnValueOnce(of({ items: [{ ...tracker, ...change }], page: { hasMore: false } }));
+      fixture.componentRef.setInput('collectionItem', buildItem({ contentType: 'series' }));
+      component.ngOnInit();
+      expect(component['inTracking']()).toBe(true);
+
+      await component['onRemoveFromTracking']();
+
+      expect(confirm.open).not.toHaveBeenCalled();
+      expect(api.deleteByExternalId).not.toHaveBeenCalled();
+      expect(toastState.state.message()).toBe('Toast.TrackingMatchError');
+    }
+  );
+
+  it('confirms and removes the viewer’s aliased tracker, not the shared source', async () => {
+    const tracker = buildApiItem({
+      listType: 'tracking',
+      contentType: 'book',
+      title: 'My edition',
+      externalProvider: 'openlibrary',
+      externalItemId: '9780306406157',
+      watched: true,
+    });
+    fixture.componentRef.setInput(
+      'collectionItem',
+      buildItem({
+        listType: 'books',
+        contentType: 'book',
+        externalProvider: 'openlibrary',
+        externalItemId: 'OL123W',
+        watched: true,
+        ownerShareCode: 'owner-code',
+        externalIds: [{ source: 'isbn', id: tracker.externalItemId }],
+      })
+    );
+    api.getMatchedItems.mockReturnValue(of({ items: [tracker], page: { hasMore: false } }));
+    component.ngOnInit();
+    confirm.open.mockReturnValue(of(true));
+    await fixture.whenStable();
+
+    await component['onRemoveFromTracking']();
+
+    expect(confirm.open).toHaveBeenCalledWith(
+      'Confirm.Delete',
+      expect.objectContaining({ confirmationText: tracker.title })
+    );
+    expect(api.deleteByExternalId).toHaveBeenCalledWith(
+      'openlibrary',
+      tracker.externalItemId,
+      tracker.hash,
+      undefined,
+      'tracking',
+      expect.objectContaining({
+        externalProvider: 'openlibrary',
+        externalItemId: 'OL123W',
+        ownerShareCode: 'owner-code',
+      })
+    );
+    expect(collectionService.deleteCollectionItem).toHaveBeenCalledWith(tracker, undefined, 'tracking');
+    expect(component['finished']()).toBe(false);
+    expect(component['inTracking']()).toBe(false);
+  });
+
   it('opens the watching item dialog from a library series already in watching', async () => {
     const watchingItem = buildApiItem({ listType: 'tracking', tags: [SERIES_TAG], hash: 'watching-hash' });
-    api.collectionItemExists.mockReturnValue(of({ exists: true, hash: 'watching-hash' }));
     api.getMatchedItems.mockReturnValue(
       of({ items: [watchingItem], page: { limit: 1, hasMore: false, nextCursor: null } })
     );
@@ -1981,7 +2655,7 @@ describe('ItemDialog', () => {
     expect(portal.closeAll).toHaveBeenCalled();
     expect(portal.open).not.toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith(['/collection', 'tracking'], {
-      queryParams: { item: 'omdb:tt1234567' },
+      queryParams: { item: 'omdb:tt1234567', itemOwner: 'own-code' },
     });
   });
 
@@ -1989,7 +2663,7 @@ describe('ItemDialog', () => {
     component['onDialogClosed']();
 
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -2142,12 +2816,12 @@ describe('ItemDialog', () => {
     const externalIds = [{ source: 'imdb' as const, id: 'tt1234567' }];
     fixture.componentRef.setInput('collectionItem', buildItem({ tags: [SERIES_TAG], externalIds }));
     fixture.detectChanges();
-    component['trackingExists'].set(true);
+    component['trackingItem'].set(buildApiItem({ listType: 'tracking', contentType: 'series' }));
 
     await component['onOpenInTracking']();
 
     expect(api.getMatchedItems).toHaveBeenCalledWith({
-      identities: externalIds,
+      identities: [{ source: 'omdb', id: 'tt1234567' }, ...externalIds],
       limit: 1,
       filters: { listType: 'tracking', shared: 'mine' },
     });
@@ -2157,7 +2831,7 @@ describe('ItemDialog', () => {
   it('does not remove tracking twin without its hash', async () => {
     fixture.componentRef.setInput('collectionItem', buildItem({ tags: [SERIES_TAG] }));
     fixture.detectChanges();
-    component['trackingExists'].set(true);
+    component['trackingItem'].set(buildApiItem({ listType: 'tracking', contentType: 'series', hash: '' }));
 
     await component['onRemoveFromTracking']();
 
@@ -2191,7 +2865,7 @@ describe('ItemDialog', () => {
     expect(collectionService.updateCollectionItem).toHaveBeenCalled();
   });
 
-  it('updates completed episodes without replacing item when dialog returns no item', () => {
+  it('uses the committed episode revision and its seasons for the next metadata edit', () => {
     fixture.componentRef.setInput(
       'collectionItem',
       buildItem({
@@ -2207,14 +2881,22 @@ describe('ItemDialog', () => {
     const completedInputs = portal.openStacked.mock.calls[0][1] as {
       externalProvider: string;
       externalItemId: string;
-      saved: (episodes: Array<{ season: number; episode: number }>, item?: CollectionItemModel) => void;
+      saved: (
+        episodes: Array<{ season: number; episode: number }>,
+        item: CollectionItemModel,
+        seasons: Array<{ season: number; episodes: number }>
+      ) => void;
     };
-    completedInputs.saved([{ season: 1, episode: 1 }]);
+    const saved = { ...component.collectionItem(), hash: 'committed' };
+    const seasons = [{ season: 1, episodes: 3 }];
+    completedInputs.saved([{ season: 1, episode: 1 }], saved, seasons);
 
     expect(completedInputs).toEqual(
       expect.objectContaining({ externalProvider: 'openlibrary', externalItemId: '9780306406157' })
     );
     expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
-    expect(collectionService.updateCollectionItem).not.toHaveBeenCalled();
+    expect(component.collectionItem()).toEqual(saved);
+    component['onManageSeriesMetadata']();
+    expect(portal.openStacked.mock.calls[1][1]).toMatchObject({ initialHash: 'committed', initialSeasons: seasons });
   });
 });

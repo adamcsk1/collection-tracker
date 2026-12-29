@@ -166,6 +166,52 @@ describe('ApiService', () => {
     await expect(promise).resolves.toEqual({ items: [{ title: 'Item' }], page });
   });
 
+  it('preserves commas in individual tag and genre filters', async () => {
+    const filters = { tags: ['#red,blue', '#green'], genres: ['Pop, Rock'] };
+    const promise = lastValueFrom(service.searchItems(filters));
+    const request = httpMock.expectOne(
+      'https://api.test/collection-items?limit=50&listFormat=repeated&tags=%23red%2Cblue&tags=%23green&genres=Pop%2C+Rock'
+    );
+    request.flush({ data: [], page: { limit: 50, hasMore: false, nextCursor: null } });
+    await expect(promise).resolves.toMatchObject({ items: [] });
+  });
+
+  it('switches from GET to JSON search when the next cursor pushes the encoded URL over the limit', async () => {
+    const filters = {
+      tags: ['#red,blue', ...Array.from({ length: 40 }, (_, index) => `#${'日'.repeat(16)}${index}`)],
+      genres: ['Drama, Film'],
+      favorite: false,
+      orderBy: 'alphabet' as const,
+    };
+    const cursor = 'a'.repeat(5600);
+    const first = lastValueFrom(service.searchItems(filters, null, 1));
+    const get = httpMock.expectOne(
+      (request) => request.method === 'GET' && request.url.includes('listFormat=repeated')
+    );
+    get.flush({ data: [], page: { limit: 1, hasMore: true, nextCursor: cursor } });
+
+    const second = lastValueFrom(service.searchItems(filters, (await first).page.nextCursor, 1));
+    const post = httpMock.expectOne('https://api.test/collection-items/search');
+    expect(post.request.method).toBe('POST');
+    expect(post.request.body).toEqual({ ...filters, limit: 1, cursor });
+    const page = { limit: 1, hasMore: false, nextCursor: null };
+    post.flush({ data: [{ title: 'Second' }], page });
+    await expect(second).resolves.toEqual({ items: [{ title: 'Second' }], page });
+  });
+
+  it('posts oversized initial searches without sending a separate oversized suggestion GET', async () => {
+    const search = '日'.repeat(2000);
+    const suggestions = lastValueFrom(service.getItemSearchSuggestions(search, 3, 'library'));
+    httpMock.expectNone((request) => request.method === 'GET');
+    await expect(suggestions).resolves.toEqual({ suggestions: [] });
+    const results = lastValueFrom(service.searchItems({ search }));
+    const request = httpMock.expectOne('https://api.test/collection-items/search');
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toEqual({ search, limit: 50 });
+    request.flush({ data: [], page: { limit: 50, hasMore: false, nextCursor: null } });
+    await expect(results).resolves.toMatchObject({ items: [] });
+  });
+
   it('uses collection search defaults and omits absent filters', async () => {
     const promise = lastValueFrom(service.searchItems());
 
@@ -199,6 +245,7 @@ describe('ApiService', () => {
   it.each([
     [{}, 'https://api.test/collection-items/statistics'],
     [{ type: 'movie' as const }, 'https://api.test/collection-items/statistics?type=movie'],
+    [{ exactTags: true }, 'https://api.test/collection-items/statistics?exactTags=true'],
   ])('loads scoped statistics with filters %o', async (filters, expectedUrl) => {
     const statistics = {
       scope: 'all' as const,
@@ -305,27 +352,39 @@ describe('ApiService', () => {
     expect(alertSpy).not.toHaveBeenCalled();
   });
 
-  it('checks collection item existence by external identity', async () => {
-    const externalIds = [{ source: 'omdb' as const, id: 'item,with,comma' }];
+  it('sends long identities, aliases and scope in the JSON body without expanding the URL', async () => {
+    const externalIdentityId = `catalog/${'日'.repeat(504)}`;
+    const externalIds = ['語', '書', '紙'].map((value) => ({
+      source: 'omdb' as const,
+      id: `catalog/${value.repeat(504)}`,
+    }));
     const promise = lastValueFrom(
-      service.collectionItemExists('provider/id', 'item/id', 'share/code', 'up-next', externalIds)
+      service.collectionItemExists('omdb', externalIdentityId, 'share/code', 'up-next', externalIds)
     );
 
-    const existsRequest = httpMock.expectOne(
-      `https://api.test/collection-items/exists?externalIdentitySource=provider%2Fid&externalIdentityId=item%2Fid&ownerShareCode=share%2Fcode&listType=up-next&externalIds=${encodeURIComponent(JSON.stringify(externalIds))}`
-    );
-    expect(existsRequest.request.method).toBe('GET');
+    const existsRequest = httpMock.expectOne('https://api.test/collection-items/exists');
+    expect(existsRequest.request.method).toBe('POST');
+    expect(existsRequest.request.body).toEqual({
+      externalIdentitySource: 'omdb',
+      externalIdentityId,
+      externalIds,
+      ownerShareCode: 'share/code',
+      listType: 'up-next',
+    });
     existsRequest.flush({ data: { exists: true } });
 
     await expect(promise).resolves.toEqual({ exists: true });
   });
 
-  it('omits empty optional item existence parameters', async () => {
+  it('checks the default scope with an empty alias list', async () => {
     const promise = lastValueFrom(service.collectionItemExists('omdb', 'tt1', undefined, undefined, []));
 
-    const existsRequest = httpMock.expectOne(
-      'https://api.test/collection-items/exists?externalIdentitySource=omdb&externalIdentityId=tt1'
-    );
+    const existsRequest = httpMock.expectOne('https://api.test/collection-items/exists');
+    expect(existsRequest.request.body).toEqual({
+      externalIdentitySource: 'omdb',
+      externalIdentityId: 'tt1',
+      externalIds: [],
+    });
     existsRequest.flush({ data: { exists: false } });
 
     await expect(promise).resolves.toEqual({ exists: false });
@@ -335,9 +394,7 @@ describe('ApiService', () => {
     const promise = lastValueFrom(service.collectionItemExists('omdb', 'tt1'));
     const error = { detail: 'Read access denied' };
 
-    const request = httpMock.expectOne(
-      'https://api.test/collection-items/exists?externalIdentitySource=omdb&externalIdentityId=tt1'
-    );
+    const request = httpMock.expectOne('https://api.test/collection-items/exists');
     request.flush(error, { status: 403, statusText: 'Forbidden' });
 
     await expect(promise).rejects.toMatchObject({ status: 403, error });
@@ -350,9 +407,7 @@ describe('ApiService', () => {
     );
     const error = { detail: 'Existence check unavailable' };
 
-    const request = httpMock.expectOne(
-      'https://api.test/collection-items/exists?externalIdentitySource=omdb&externalIdentityId=tt1'
-    );
+    const request = httpMock.expectOne('https://api.test/collection-items/exists');
     request.flush(error, { status, statusText: status === 403 ? 'Forbidden' : 'Server Error' });
 
     await expect(promise).rejects.toMatchObject({ status, error });
@@ -404,6 +459,23 @@ describe('ApiService', () => {
     deleteRequest.flush(null, { status: 204, statusText: 'No Content' });
 
     await expect(promise).resolves.toBeNull();
+  });
+
+  it('passes the source separately from the viewer’s tracker for both destructive actions', async () => {
+    const source = { externalProvider: 'omdb', externalItemId: 'work/1', ownerShareCode: 'owner/code' } as const;
+    const path = 'https://api.test/collection-items/omdb/tracker';
+    const query = 'sourceOwnerShareCode=owner%2Fcode&sourceExternalProvider=omdb&sourceExternalItemId=work%2F1';
+    const undo = lastValueFrom(service.deleteCompletedItemByExternalId('omdb', 'tracker', 'v/1', source));
+    httpMock
+      .expectOne(`${path}/tracking/completed/from-source?hash=v%2F1&${query}`)
+      .flush(null, { status: 204, statusText: 'No Content' });
+    await expect(undo).resolves.toBeNull();
+
+    const removal = lastValueFrom(service.deleteByExternalId('omdb', 'tracker', 'hash', undefined, 'tracking', source));
+    httpMock
+      .expectOne(`${path}/tracking/from-source?hash=hash&${query}`)
+      .flush(null, { status: 409, statusText: 'Conflict' });
+    await expect(removal).rejects.toMatchObject({ status: 409 });
   });
 
   it('retrieves collection item shares by external identity', async () => {
@@ -507,7 +579,15 @@ describe('ApiService', () => {
     await expect(promise).resolves.toEqual({ changedCount: 2 });
   });
 
-  it('deletes all series tracker items', async () => {
+  it('deletes only series when requested', async () => {
+    const promise = lastValueFrom(service.deleteAllTrackedSeries());
+    const deleteRequest = httpMock.expectOne('https://api.test/collection-items/tracking/series/all');
+    expect(deleteRequest.request.method).toBe('DELETE');
+    deleteRequest.flush({ data: { changedCount: 1 } });
+    await expect(promise).resolves.toEqual({ changedCount: 1 });
+  });
+
+  it('deletes all tracker items when no scope is supplied', async () => {
     const promise = lastValueFrom(service.deleteAllTrackingItems());
 
     const deleteRequest = httpMock.expectOne('https://api.test/collection-items/tracking');
@@ -553,10 +633,10 @@ describe('ApiService', () => {
   });
 
   it('deletes a movie tracker item by external identity', async () => {
-    const promise = lastValueFrom(service.deleteCompletedItemByExternalId('provider/id', 'item/id'));
+    const promise = lastValueFrom(service.deleteCompletedItemByExternalId('provider/id', 'item/id', 'v/1'));
 
     const deleteRequest = httpMock.expectOne(
-      'https://api.test/collection-items/provider%2Fid/item%2Fid/tracking/completed'
+      'https://api.test/collection-items/provider%2Fid/item%2Fid/tracking/completed?hash=v%2F1'
     );
     expect(deleteRequest.request.method).toBe('DELETE');
     deleteRequest.flush(null, { status: 204, statusText: 'No Content' });
@@ -577,6 +657,17 @@ describe('ApiService', () => {
     addRequest.flush({ data: { changedCount: 1 } });
 
     await expect(promise).resolves.toEqual({ changedCount: 1 });
+  });
+
+  it('requests series completion in the same call as a shared library copy', async () => {
+    const promise = lastValueFrom(service.addTrackingItemByExternalId('omdb', 'tt1', undefined, 'owner', true));
+    const copy = httpMock.expectOne(
+      'https://api.test/collection-items/omdb/tt1/tracking?ownerShareCode=owner&completeSeries=true'
+    );
+    expect(copy.request.method).toBe('POST');
+    const data = { item: { watchedAt: '2026-01-01' } };
+    copy.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('retrieves user tag management', async () => {
@@ -1147,9 +1238,9 @@ describe('ApiService', () => {
       'https://api.test/collection-items/provider%2Fid/item%2Fid/tracking/seasons?ownerShareCode=owner%2Fcode'
     );
     expect(request.request.method).toBe('GET');
-    request.flush({ data: { seasons: [] } });
-
-    await expect(promise).resolves.toEqual({ seasons: [] });
+    const data = { seasons: [], item: { hash: 'original' } };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('refreshes shared owner series tracker seasons by external identity', async () => {
@@ -1160,13 +1251,17 @@ describe('ApiService', () => {
     );
     expect(request.request.method).toBe('POST');
     expect(request.request.body).toEqual({});
-    request.flush({ data: { seasons: [] } });
-
-    await expect(promise).resolves.toEqual({ seasons: [] });
+    const data = {
+      seasons: [{ season: 1, episodes: 2 }],
+      completedEpisodes: [{ season: 1, episode: 2 }],
+      item: { hash: 'refreshed' },
+    };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('updates shared owner series tracker seasons by external identity', async () => {
-    const payload = { seasons: [{ season: 1, episodes: 2 }] };
+    const payload = { hash: 'original', seasons: [{ season: 1, episodes: 2 }] };
     const promise = lastValueFrom(
       service.updateTrackingSeasonsByExternalId('provider/id', 'item/id', payload, 'owner/code')
     );
@@ -1176,21 +1271,23 @@ describe('ApiService', () => {
     );
     expect(request.request.method).toBe('PUT');
     expect(request.request.body).toEqual(payload);
-    request.flush({ data: payload });
-
-    await expect(promise).resolves.toEqual(payload);
+    const data = { seasons: payload.seasons, item: { hash: 'saved' } };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('deletes shared owner series tracker seasons by external identity', async () => {
-    const promise = lastValueFrom(service.deleteTrackingSeasonsByExternalId('provider/id', 'item/id', 'owner/code'));
+    const promise = lastValueFrom(
+      service.deleteTrackingSeasonsByExternalId('provider/id', 'item/id', 'v/1', 'owner/code')
+    );
 
     const request = httpMock.expectOne(
-      'https://api.test/collection-items/provider%2Fid/item%2Fid/tracking/seasons?ownerShareCode=owner%2Fcode'
+      'https://api.test/collection-items/provider%2Fid/item%2Fid/tracking/seasons?hash=v%2F1&ownerShareCode=owner%2Fcode'
     );
     expect(request.request.method).toBe('DELETE');
-    request.flush({ data: { seasons: [] } });
-
-    await expect(promise).resolves.toEqual({ seasons: [] });
+    const data = { seasons: [], item: { hash: 'deleted' } };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('retrieves shared owner completed episodes by external identity', async () => {
@@ -1202,13 +1299,13 @@ describe('ApiService', () => {
       'https://api.test/collection-items/provider%2Fid/item%2Fid/tracking/completed-episodes?ownerShareCode=owner%2Fcode'
     );
     expect(request.request.method).toBe('GET');
-    request.flush({ data: { completedEpisodes: [] } });
-
-    await expect(promise).resolves.toEqual({ completedEpisodes: [] });
+    const data = { completedEpisodes: [], lastCompletedEpisode: null, item: { hash: 'original' } };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('updates shared owner completed episodes by external identity', async () => {
-    const payload = { completedEpisodes: [{ season: 1, episode: 2 }] };
+    const payload = { hash: 'original', completedEpisodes: [{ season: 1, episode: 2 }] };
     const promise = lastValueFrom(
       service.updateTrackingCompletedEpisodesByExternalId('provider/id', 'item/id', payload, 'owner/code')
     );
@@ -1218,9 +1315,13 @@ describe('ApiService', () => {
     );
     expect(request.request.method).toBe('PUT');
     expect(request.request.body).toEqual(payload);
-    request.flush({ data: payload });
-
-    await expect(promise).resolves.toEqual(payload);
+    const data = {
+      completedEpisodes: payload.completedEpisodes,
+      lastCompletedEpisode: payload.completedEpisodes[0],
+      item: { hash: 'saved' },
+    };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('marks all series tracker episodes completed by external identity', async () => {
@@ -1230,9 +1331,9 @@ describe('ApiService', () => {
       'https://api.test/collection-items/provider%2Fid/item%2Fid/tracking/actions/mark-completed'
     );
     expect(request.request.method).toBe('PUT');
-    request.flush({ data: { completedEpisodes: [] } });
-
-    await expect(promise).resolves.toEqual({ completedEpisodes: [] });
+    const data = { completedEpisodes: [], lastCompletedEpisode: null, item: { hash: 'completed' } };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('encodes the fourth owner argument when marking shared series episodes completed', async () => {
@@ -1245,9 +1346,10 @@ describe('ApiService', () => {
     );
     expect(request.request.method).toBe('PUT');
     expect(request.request.body).toBeNull();
-    request.flush({ data: { completedEpisodes: [{ season: 1, episode: 1 }] } });
-
-    await expect(promise).resolves.toEqual({ completedEpisodes: [{ season: 1, episode: 1 }] });
+    const episode = { season: 1, episode: 1 };
+    const data = { completedEpisodes: [episode], lastCompletedEpisode: episode, item: { hash: 'completed' } };
+    request.flush({ data });
+    await expect(promise).resolves.toEqual(data);
   });
 
   it('retains third-argument error suppression with a fourth owner argument', async () => {
@@ -1266,7 +1368,7 @@ describe('ApiService', () => {
 
   it('alerts and rethrows completed episode update errors by default', async () => {
     const promise = lastValueFrom(
-      service.updateTrackingCompletedEpisodesByExternalId('omdb', 'tt1', { completedEpisodes: [] })
+      service.updateTrackingCompletedEpisodesByExternalId('omdb', 'tt1', { hash: 'original', completedEpisodes: [] })
     );
     const error = { detail: 'Episode update failed' };
 
@@ -1278,7 +1380,7 @@ describe('ApiService', () => {
   });
 
   it.each([403, 500])('suppresses completed episode update alerts and rethrows status %s', async (status) => {
-    const payload = { completedEpisodes: [{ season: 1, episode: 2 }] };
+    const payload = { hash: 'original', completedEpisodes: [{ season: 1, episode: 2 }] };
     const promise = lastValueFrom(
       service.updateTrackingCompletedEpisodesByExternalId('omdb', 'tt1', payload, 'owner/code', {
         suppressErrorAlert: true,

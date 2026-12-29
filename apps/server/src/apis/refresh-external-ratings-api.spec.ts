@@ -136,6 +136,66 @@ describe('refresh-external-ratings-api', () => {
     ]);
   });
 
+  it.each(['edited', 'replaced', 'deleted', 'unshared'])('skips an item %s during a ratings fetch', async (action) => {
+    insertUser();
+    insertUser('owner');
+    const database = getDatabase();
+    insertLibraryShare(database, 'owner', 'user', { canUpdate: true });
+    insertItem('tt-1', 'hash', 'owner');
+    vi.stubGlobal('fetch', async () => {
+      if (action === 'edited') {
+        database.prepare("UPDATE collection_items SET title = 'Edited', content_hash = 'new'").run();
+      } else if (action === 'unshared') {
+        database.prepare("UPDATE user_share_grants SET can_update = 0 WHERE content_type = 'movie'").run();
+      } else {
+        database.prepare('DELETE FROM collection_items').run();
+        if (action === 'replaced') insertItem('tt-1', 'hash', 'owner');
+      }
+      return ratingsResponse('tt-1', '9.0');
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', query: { ownerShareCode: getUserShareCode('owner') } },
+      response
+    );
+    const { register } = await import('./refresh-external-ratings-api');
+    register(app);
+    await handlerPromise();
+
+    expect(response.send).toHaveBeenCalledWith({ count: 1, checked: 1, fixed: 0, errors: 1 });
+    expect(getRatings('tt-1')).toEqual(action === 'deleted' ? [] : [{ source: 'imdb', value: '7.0' }]);
+    if (action === 'edited') {
+      expect(database.prepare('SELECT title, content_hash FROM collection_items').get()).toEqual({
+        title: 'Edited',
+        content_hash: 'new',
+      });
+    }
+  });
+
+  it('skips an edited item in a later batch and still visits every other original item', async () => {
+    insertUser();
+    for (let index = 1; index <= 51; index++) insertItem(`tt${index}`);
+    const database = getDatabase();
+    let fetched = 0;
+    vi.stubGlobal('fetch', async () => {
+      if (!fetched) {
+        database.prepare("UPDATE collection_items SET content_hash = 'edited' WHERE external_item_id = 'tt1'").run();
+        insertItem('tt52');
+      }
+      return ratingsResponse(`tt${51 - fetched++}`, '9.0');
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    const { register } = await import('./refresh-external-ratings-api');
+    register(app);
+    await handlerPromise();
+
+    expect(response.send).toHaveBeenCalledWith({ count: 51, checked: 51, fixed: 50, errors: 1 });
+    expect(fetched).toBe(50);
+    expect(getRatings('tt1')).toEqual([{ source: 'imdb', value: '7.0' }]);
+    expect(getRatings('tt52')).toEqual([{ source: 'imdb', value: '7.0' }]);
+  });
+
   it('does not update unchanged ratings', async () => {
     insertUser();
     insertItem('tt-1', 'hash', 'user', '8.4', '96%', '85/100');
@@ -265,11 +325,14 @@ describe('refresh-external-ratings-api', () => {
     ]);
   });
 
-  it('returns 404 when the shared library owner is not found', async () => {
+  it.each([
+    ['missing-owner-code', 404],
+    [['other', 'other'], 400],
+  ] as const)('rejects invalid library owner %j', async (ownerShareCode, status) => {
     insertUser('user');
 
     const response = mockResponse();
-    const request: any = { usernameHash: 'user', query: { ownerShareCode: 'missing-owner-code' } };
+    const request = { usernameHash: 'user', query: { ownerShareCode } };
     const { app, handlerPromise } = buildApp(request, response);
 
     const { register } = await import('./refresh-external-ratings-api');
@@ -277,7 +340,7 @@ describe('refresh-external-ratings-api', () => {
 
     await handlerPromise();
 
-    expect(response.code).toHaveBeenCalledWith(404);
+    expect(response.code).toHaveBeenCalledWith(status);
   });
 
   it('rejects shared ratings refresh without update permission', async () => {

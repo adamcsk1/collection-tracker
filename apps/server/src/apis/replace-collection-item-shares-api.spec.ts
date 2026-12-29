@@ -20,6 +20,15 @@ describe('replace-collection-item-shares-api', () => {
     vi.clearAllMocks();
   });
 
+  it('rejects malformed ISBNs before looking up selections', async () => {
+    const response = await invokePut({
+      usernameHash: 'owner',
+      params: { externalIdentitySource: 'isbn', externalIdentityId: '9780306406156' },
+      body: { selections: [] },
+    });
+    expect(response.code).toHaveBeenCalledWith(400);
+  });
+
   it('atomically creates first selected scope and exact physical selection', async () => {
     insertShareTestUser(getDatabase(), 'owner');
     insertShareTestUser(getDatabase(), 'recipient');

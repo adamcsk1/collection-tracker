@@ -100,7 +100,7 @@ describe('mark-all-movies-uncompleted-api', () => {
     expect(response.send).toHaveBeenCalledWith({ changedCount: 0 });
   });
 
-  it('deletes current user tracking copies that match a readable shared library', async () => {
+  it('deletes matching tracking copies before yielding after shared library authorization', async () => {
     insertUser('user');
     insertUser('owner');
     insertLibraryShare(getDatabase(), 'owner', 'user', { canRead: true });
@@ -116,29 +116,32 @@ describe('mark-all-movies-uncompleted-api', () => {
     const { register } = await import('./mark-all-movies-uncompleted-api');
     register(app);
 
-    await handlerPromise();
-    expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
-
+    const pending = handlerPromise();
     const rows = getDatabase()
       .prepare(
         'SELECT username_hash, external_item_id, list_type FROM collection_items WHERE list_type = ? ORDER BY external_item_id'
       )
       .all('tracking');
+    await pending;
+    expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
     expect(rows).toEqual([{ username_hash: 'user', external_item_id: 'tt-own-only', list_type: 'tracking' }]);
   });
 
-  it('returns 404 when the shared library owner is missing', async () => {
+  it.each([
+    ['missing-owner-code', 404],
+    [['other', 'other'], 400],
+  ] as const)('rejects invalid library owner %j', async (ownerShareCode, status) => {
     insertUser('user');
 
     const response = mockResponse();
-    const request: any = { usernameHash: 'user', query: { ownerShareCode: 'missing-owner-code' } };
+    const request = { usernameHash: 'user', query: { ownerShareCode } };
     const { app, handlerPromise } = buildApp(request, response);
 
     const { register } = await import('./mark-all-movies-uncompleted-api');
     register(app);
 
     await handlerPromise();
-    expect(response.code).toHaveBeenCalledWith(404);
+    expect(response.code).toHaveBeenCalledWith(status);
     expect(response.send).toHaveBeenCalledWith();
   });
 

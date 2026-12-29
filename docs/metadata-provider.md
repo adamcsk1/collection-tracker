@@ -58,3 +58,11 @@ The service implements the [normalized provider contract](./external-metadata-pr
 - `GET /v1/{provider}/items/{id}`
 - `GET /v1/omdb/items/by-imdb/{id}`
 - `GET /v1/omdb/items/{id}/seasons`
+
+The router accepts decoded IDs up to 512 UTF-16 code units, matching the Tracker API. Longer IDs return `414`
+before the adapter runs. This routing limit does not change the [identity scheme for each provider](./external-metadata-provider-contract.md).
+For example, `catalog/123` can identify a local collection item but is not an IMDb ID for automatic season lookup.
+
+If OMDb omits an advertised season, a season request fails, or the adapter has to truncate the result, it returns
+the usable seasons with `data.partial: true`. Tracker can use them to initialize a new series, but not to replace
+saved metadata. A failed series lookup returns an empty season list, which also prevents a refresh.

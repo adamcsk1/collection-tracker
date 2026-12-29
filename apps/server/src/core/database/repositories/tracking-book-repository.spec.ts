@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getDatabase } from '../database';
 import { insertLibraryShare } from '../../../../test/mocks/share-mock';
+import { upsertExternalItemIdentities } from './external-item-identity-repository';
 import {
   copyBookToCompletedByExternalId,
   deleteCompletedBookByExternalId,
@@ -80,6 +81,38 @@ describe('tracking-book-repository', () => {
     );
     expect(copied?.plannedYear).toBe(sourceOwner === 'user' ? 2026 : undefined);
   });
+  it('completes a shared work through the recipient ISBN once without losing progress', () => {
+    insertUser('user');
+    insertUser('owner');
+    const db = getDatabase();
+    const isbn = '9780306406157';
+    insertBookItem('owner', 'OL123W');
+    upsertExternalItemIdentities(db, 'owner', 'openlibrary:OL123W', 'openlibrary', 'OL123W', [
+      { source: 'isbn', id: isbn },
+    ]);
+    insertBookItem('user', isbn, [], 'tracking', {
+      canonicalItemId: `isbn:${isbn}`,
+      completed: false,
+      progressCurrent: 11,
+      progressTotal: 99,
+    });
+    upsertExternalItemIdentities(db, 'user', `isbn:${isbn}`, 'openlibrary', isbn);
+    expect(markAllBooksAsCompleted(db, 'user', 'owner')).toBe(1);
+    expect(markAllBooksAsCompleted(db, 'user', 'owner')).toBe(0);
+    expect(copyBookToCompletedByExternalId(db, 'user', 'owner', 'openlibrary', 'OL123W', 'books')).toMatchObject({
+      externalItemId: isbn,
+      watchedAt: expect.any(String),
+      progressCurrent: 11,
+      progressTotal: 99,
+    });
+    expect(markAllBooksAsUncompleted(db, 'user', 'owner', [])).toBe(0);
+    expect(markAllBooksAsUncompleted(db, 'user', 'owner')).toBe(1);
+    expect(markAllBooksAsUncompleted(db, 'user', 'owner')).toBe(0);
+    expect(
+      db.prepare('SELECT completed_at, progress_current, progress_total FROM collection_item_tracker_state').all()
+    ).toEqual([{ completed_at: null, progress_current: 11, progress_total: 99 }]);
+  });
+
   it('markAllBooksAsCompleted copies uncompleted library books to tracker', () => {
     insertUser('user');
     insertBookItem('user', '9780132350884', ['#book']);

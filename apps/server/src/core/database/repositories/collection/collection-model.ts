@@ -31,12 +31,16 @@ export interface CollectionItemRow {
   plot: string;
   image: string;
   content_hash: string;
+  tracking_revision: number;
+  progress_revision: number;
   created_at: string;
   updated_at: string;
   watched_at: string | null;
   progress_current: number | null;
   progress_total: number | null;
 }
+
+export type MetadataRefreshTarget = Pick<CollectionItemRow, 'id' | 'list_type' | 'content_hash' | 'tracking_revision'>;
 
 export const collectionItemProjection = (alias = 'collection_items'): string => `${alias}.id,
   ${alias}.username_hash,
@@ -75,6 +79,8 @@ export const collectionItemProjection = (alias = 'collection_items'): string => 
   ${alias}.description AS plot,
   ${alias}.image,
   ${alias}.content_hash,
+  ${alias}.tracking_revision,
+  ${alias}.progress_revision,
   ${alias}.created_at,
   ${alias}.updated_at,
   (SELECT completed_at FROM collection_item_tracker_state WHERE item_id = ${alias}.id) AS watched_at,
@@ -92,6 +98,13 @@ export interface AiSearchCollectionItem extends CollectionItemApiModel {
   completedEpisodes: number | null;
   totalEpisodes: number | null;
   progressPercent: number | null;
+}
+
+export interface CollectionItemInsertOptions {
+  viewerUsernameHash?: string;
+  canonicalItemId?: string;
+  watchedAt?: string | null;
+  markCompleted?: boolean;
 }
 
 export interface CollectionItemQueryOptions {

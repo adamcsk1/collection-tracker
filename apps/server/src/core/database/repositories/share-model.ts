@@ -17,6 +17,13 @@ export interface UserShareGrantRow {
   scope_mode: 'selected' | 'all';
 }
 
+export interface SelectedItemShareRow extends UserShareGrantRow {
+  external_provider: string;
+  external_item_id: string;
+  created_at: string;
+  is_default_owner: number;
+}
+
 export interface UserShareDetailsRow {
   share_id: number;
   direction: 'incoming' | 'outgoing';

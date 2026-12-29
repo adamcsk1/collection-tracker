@@ -26,17 +26,26 @@ import { apiStateToken } from '@services/api/api-store';
 import { ConfirmService } from '@services/confirm-service';
 import { PortalService } from '@services/portal-service';
 import {
+  MAX_COLLECTION_MATCHED_ITEM_IDENTITIES,
+  MAX_TRACKER_LOOKUP_BODY_BYTES,
+} from '@shared/constants/collection-matched-items-api-const';
+import {
   CollectionItemChangeApiModel,
+  CollectionMatchedItemsApiRequestModel,
   TrackingSeasonMetadataModel,
   TrackingCompletedEpisodeModel,
 } from '@shared/models/api-model';
 import { toCollectionItemChange } from '@shared/utils/collection-item-change-util';
 import { parseGenreText, parseTagText } from '@shared/utils/collection-item-text-util';
-import { isImdbShapedExternalItemId, mergeImdbExternalId } from '@shared/utils/external-metadata-identity-util';
+import {
+  isImdbShapedExternalItemId,
+  mergeExternalIds,
+  mergeImdbExternalId,
+} from '@shared/utils/external-metadata-identity-util';
 import { normalizeIMDbRating } from '@shared/utils/external-metadata-ratings-util';
 import { resolveImdbId } from '@shared/utils/imdb-id-util';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
-import { finalize, firstValueFrom, map, mergeMap, of } from 'rxjs';
+import { catchError, finalize, firstValueFrom, forkJoin, map, mergeMap, Observable, of, Subscription } from 'rxjs';
 import { sharesStateToken } from '../../../shares/shares-store';
 import { mainStateToken } from '../../../main/main-store';
 import { CollectionItemModel } from '../../collection-model';
@@ -45,7 +54,7 @@ import { clearCollectionItemQuery, setCollectionItemQuery } from '../../utils/co
 import { SeriesSeasonMetadataDialog } from '../../tracking/series-season-metadata-dialog/series-season-metadata-dialog';
 import { CompletedEpisodesDialog } from '../../tracking/completed-episodes-dialog/completed-episodes-dialog';
 import { getProxyImageUrl } from '@shared/utils/proxy-image-url-util';
-import { formatTrackingEpisode } from '../../tracking/utils/tracking-progress-util';
+import { episodesInSeasons, formatTrackingEpisode } from '../../tracking/utils/tracking-progress-util';
 import {
   buildItemFormFromChange,
   validateOptionalIMDbRateFormat,
@@ -175,9 +184,14 @@ export class ItemDialog implements OnInit {
     markAsUnfinished: computed(() => this.ngxSignalTranslate.translate('MarkAsUnfinished')),
     markAsFinished: computed(() => this.ngxSignalTranslate.translate('MarkAsFinished')),
     copyToTracking: computed(() => this.ngxSignalTranslate.translate('CopyToTracking')),
-    moveToFinished: computed(() => this.ngxSignalTranslate.translate('MoveToFinished')),
-    moveToTracking: computed(() => this.ngxSignalTranslate.translate('MoveToTracking')),
+    moveToFinished: computed(() =>
+      this.ngxSignalTranslate.translate(this.isOwnItem() ? 'MoveToFinished' : 'CopyToTrackingAsCompleted')
+    ),
+    moveToTracking: computed(() =>
+      this.ngxSignalTranslate.translate(this.isOwnItem() ? 'MoveToTracking' : 'CopyToTracking')
+    ),
     openInTracking: computed(() => this.ngxSignalTranslate.translate('OpenInTracking')),
+    trackingMatchError: computed(() => this.ngxSignalTranslate.translate('Toast.TrackingMatchError')),
     manageSeriesMetadata: computed(() => this.ngxSignalTranslate.translate('ManageSeriesMetadata')),
     removeFavorite: computed(() => this.ngxSignalTranslate.translate('RemoveFavorite')),
     removeFromTracking: computed(() => this.ngxSignalTranslate.translate('RemoveFromTracking')),
@@ -358,14 +372,14 @@ export class ItemDialog implements OnInit {
   ]);
   protected readonly seriesSeasons = signal<TrackingSeasonMetadataModel[]>([]);
   protected readonly completedEpisodes = signal<TrackingCompletedEpisodeModel[]>([]);
-  protected readonly seriesSeasonsLoaded = signal(false);
-  protected readonly completedEpisodesLoaded = signal(false);
-  protected readonly trackingExists = signal(false);
-  protected readonly finishedExists = signal(false);
-  protected readonly trackingHash = signal<string | undefined>(undefined);
-  protected readonly finishedHash = signal<string | undefined>(undefined);
+  private readonly seriesSeasonsHash = signal<string | undefined>(undefined);
+  protected readonly seriesSeasonsLoading = signal(false);
+  private readonly completedEpisodesHash = signal<string | undefined>(undefined);
+  private readonly trackingItem = signal<CollectionItemModel | undefined>(undefined);
+  private trackerLookup?: Subscription;
   protected readonly allEpisodesCompleted = computed(() => {
-    if (!this.seriesSeasonsLoaded() || !this.completedEpisodesLoaded()) return this.collectionItem().watchedAt !== null;
+    if (!this.seriesSeasonsHash() || this.seriesSeasonsHash() !== this.completedEpisodesHash())
+      return this.collectionItem().watchedAt !== null;
 
     const seasons = this.seriesSeasons();
     if (!seasons.length) return false;
@@ -436,8 +450,8 @@ export class ItemDialog implements OnInit {
       this.collectionItem().listType === 'music'
   );
   protected readonly tracking = computed(() => this.collectionItem().listType === 'tracking');
-  protected readonly inTracking = computed(() => this.trackingExists());
-  protected readonly inFinished = computed(() => this.finishedExists());
+  protected readonly inTracking = computed(() => !!this.trackingItem());
+  protected readonly inFinished = computed(() => this.trackingItem()?.watched === true);
   protected readonly featurePreferences = this.mainState.state.collectionFeaturePreferences;
   protected readonly books = computed(() => this.collectionItem().listType === 'books');
   protected readonly music = computed(() => this.collectionItem().listType === 'music');
@@ -543,41 +557,39 @@ export class ItemDialog implements OnInit {
     this.loadCompletedEpisodes();
   }
 
-  private loadTrackerStates(): void {
-    const item = this.collectionItem();
-    const externalProvider = item.externalProvider;
-    const externalItemId = item.externalItemId;
-    const loadTracking =
-      (this.libraryItem() && (this.series() || this.movie())) ||
-      (this.books() && this.book()) ||
-      (this.music() && this.album()) ||
-      (this.upNext() && (this.series() || this.book() || this.album() || this.movie()));
-
-    if (loadTracking) {
-      this.api
-        .collectionItemExists(externalProvider, externalItemId, undefined, 'tracking', item.externalIds)
-        .pipe(takeUntilDestroyed(this.destroyRef))
-        .subscribe((response) => {
-          this.trackingExists.set(response.exists);
-          this.trackingHash.set(response.hash);
-          if (this.movie() || this.book() || this.album()) {
-            this.finishedExists.set(response.exists);
-            this.finishedHash.set(response.hash);
-          }
-        });
-    }
+  private setTrackingItem(item: CollectionItemModel | undefined): void {
+    this.trackerLookup?.unsubscribe();
+    this.trackingItem.set(item);
   }
 
-  private loadSeriesSeasons(): void {
-    if (!this.tracking() || !this.series()) return;
+  private loadTrackerStates(): void {
+    this.setTrackingItem(undefined);
+    if (!this.featurePreferences().tracking || (!this.ownershipItem() && !this.upNext())) return;
+    this.trackerLookup = this.lookupTrackingItem(this.collectionItem())
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (tracker) => this.trackingItem.set(tracker),
+        error: () => this.toastState.setState('message', this.translations.trackingMatchError()),
+      });
+  }
+
+  private loadSeriesSeasons(openEditor = false): void {
+    if (!this.tracking() || !this.series() || this.seriesSeasonsLoading()) return;
+    this.seriesSeasonsLoading.set(true);
     const item = this.collectionItem();
-    const seasonsRequest = item.ownerShareCode
-      ? this.api.getTrackingSeasonsByExternalId(item.externalProvider, item.externalItemId, item.ownerShareCode)
-      : this.api.getTrackingSeasonsByExternalId(item.externalProvider, item.externalItemId);
-    seasonsRequest.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((response) => {
-      this.seriesSeasons.set(response.seasons);
-      this.seriesSeasonsLoaded.set(true);
-    });
+    this.api
+      .getTrackingSeasonsByExternalId(item.externalProvider, item.externalItemId, item.ownerShareCode)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: ({ seasons, item: tracker }) => {
+          if (this.seriesSeasonsHash()) return;
+          this.seriesSeasons.set(seasons);
+          this.seriesSeasonsHash.set(tracker.hash);
+          this.seriesSeasonsLoading.set(false);
+          if (openEditor) this.onManageSeriesMetadata();
+        },
+        error: () => this.seriesSeasonsLoading.set(false),
+      });
   }
 
   private loadCompletedEpisodes(): void {
@@ -590,9 +602,15 @@ export class ItemDialog implements OnInit {
           item.ownerShareCode
         )
       : this.api.getTrackingCompletedEpisodesByExternalId(item.externalProvider, item.externalItemId);
-    completedEpisodesRequest.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((response) => {
-      this.completedEpisodes.set(response.completedEpisodes);
-      this.completedEpisodesLoaded.set(true);
+    completedEpisodesRequest.pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (response) => {
+        if (this.completedEpisodesHash() || item !== this.collectionItem()) return;
+        this.completedEpisodes.set(response.completedEpisodes);
+        this.completedEpisodesHash.set(response.item.hash);
+      },
+      error: () => {
+        if (item === this.collectionItem()) this.completedEpisodesHash.set(undefined);
+      },
     });
   }
 
@@ -602,8 +620,7 @@ export class ItemDialog implements OnInit {
     this.lastSavedItem.set(change);
   }
 
-  private applySyncedCollectionItem(item: CollectionItemModel | undefined): void {
-    if (!item) return;
+  private applySyncedCollectionItem(item: CollectionItemModel): void {
     const currentItem = this.collectionItem();
     this.collectionService.updateCollectionItem(currentItem, item, currentItem.ownerShareCode, currentItem.listType);
     this.collectionItem.set(item);
@@ -613,8 +630,8 @@ export class ItemDialog implements OnInit {
 
   private buildItemFromForm(): CollectionItemChangeApiModel {
     const formValues = this.form().value();
-    const tags = parseTagText(formValues.tagsText);
     const currentItem = this.collectionItem();
+    const savedForm = buildItemFormFromChange(currentItem);
     const canEditImdbIdentity = this.canEditImdbIdentity();
     const resolvedImdbId = canEditImdbIdentity ? resolveImdbId(formValues.IMDbId) || formValues.IMDbId.trim() : '';
     const nextImdbId = canEditImdbIdentity ? resolvedImdbId : currentItem.IMDbId;
@@ -635,12 +652,12 @@ export class ItemDialog implements OnInit {
       metacriticRate: imdbIdChanged ? '' : formValues.metacriticRate,
       userRate: formValues.userRate,
       image: formValues.image,
-      genre: parseGenreText(formValues.genreText),
-      tags,
+      genre: formValues.genreText === savedForm.genreText ? currentItem.genre : parseGenreText(formValues.genreText),
+      tags: formValues.tagsText === savedForm.tagsText ? currentItem.tags : parseTagText(formValues.tagsText),
       actors: formValues.actors,
       plot: formValues.plot,
       contentType: formValues.contentType,
-      favorite: this.collectionItem().favorite,
+      favorite: currentItem.favorite,
       progressCurrent: this.showProgress() ? formValues.progressCurrent : undefined,
       progressTotal: this.showProgress() ? formValues.progressTotal : undefined,
     };
@@ -793,6 +810,15 @@ export class ItemDialog implements OnInit {
       );
       this.collectionService.triggerReload();
       this.collectionItem.set(result.item);
+      if (this.seriesSeasonsHash() === sourceItem.hash) this.seriesSeasonsHash.set(result.item.hash);
+      if (this.completedEpisodesHash() === sourceItem.hash) this.completedEpisodesHash.set(result.item.hash);
+      if (
+        sourceItem.externalProvider !== result.item.externalProvider ||
+        sourceItem.externalItemId !== result.item.externalItemId ||
+        sourceItem.contentType !== result.item.contentType
+      ) {
+        this.loadTrackerStates();
+      }
       this.lastSavedItem.set(toCollectionItemChange(result.item));
       this.posterImageFailed.set(false);
       this.onReadOnly();
@@ -813,6 +839,7 @@ export class ItemDialog implements OnInit {
         )
       );
       this.collectionService.addCollectionItem(item.item, true);
+      this.setTrackingItem(item.item);
       const updatedSource = { ...this.collectionItem(), watched: true };
       this.collectionService.updateCollectionItem(
         this.collectionItem(),
@@ -830,52 +857,29 @@ export class ItemDialog implements OnInit {
 
   protected async onMoveToFinished(): Promise<void> {
     if (!this.featurePreferences().tracking || !this.upNext() || !(this.movie() || this.book() || this.album())) return;
-    this.spinnerLoadingState.setState('show', true);
-    try {
-      const item = await firstValueFrom(
-        this.api.addCompletedItemByExternalId(
-          this.collectionItem().externalProvider,
-          this.collectionItem().externalItemId,
-          undefined,
-          'up-next'
-        )
-      );
-      this.collectionService.addCollectionItem(item.item, true);
-      this.finishedExists.set(true);
-      this.finishedHash.set(item.item.hash);
-      this.collectionService.deleteCollectionItem(
-        this.collectionItem(),
-        this.collectionItem().ownerShareCode,
-        'up-next'
-      );
-      this.collectionService.triggerReload();
-      this.closeItemAndClearQuery();
-      this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.EditItem'));
-    } finally {
-      this.spinnerLoadingState.setState('show', false);
-    }
+    await this.addUpNextToTracking(true);
   }
 
   protected async onMoveToTracking(): Promise<void> {
     if (!this.featurePreferences().tracking || !this.upNext() || !(this.series() || this.book() || this.album()))
       return;
+    await this.addUpNextToTracking(false);
+  }
+
+  private async addUpNextToTracking(markCompleted: boolean): Promise<void> {
+    const source = this.collectionItem();
+    const { externalProvider, externalItemId, ownerShareCode } = source;
     this.spinnerLoadingState.setState('show', true);
     try {
-      const item = await firstValueFrom(
-        this.api.addTrackingItemByExternalId(
-          this.collectionItem().externalProvider,
-          this.collectionItem().externalItemId,
-          'up-next'
-        )
-      );
-      this.collectionService.addCollectionItem(item.item, true);
-      this.trackingExists.set(true);
-      this.trackingHash.set(item.item.hash);
-      this.collectionService.deleteCollectionItem(
-        this.collectionItem(),
-        this.collectionItem().ownerShareCode,
-        'up-next'
-      );
+      const request = markCompleted
+        ? this.api.addCompletedItemByExternalId(externalProvider, externalItemId, ownerShareCode, 'up-next')
+        : this.api.addTrackingItemByExternalId(externalProvider, externalItemId, 'up-next', ownerShareCode);
+      const { item } = await firstValueFrom(request);
+      this.collectionService.addCollectionItem(item, true);
+      this.setTrackingItem(item);
+      if (!ownerShareCode || ownerShareCode === item.ownerShareCode) {
+        this.collectionService.deleteCollectionItem(source, ownerShareCode, 'up-next');
+      }
       this.collectionService.triggerReload();
       this.closeItemAndClearQuery();
       this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.EditItem'));
@@ -904,13 +908,84 @@ export class ItemDialog implements OnInit {
         )
       );
       this.collectionService.addCollectionItem(item.item, true);
-      this.trackingExists.set(true);
-      this.trackingHash.set(item.item.hash);
+      this.setTrackingItem(item.item);
       this.collectionService.triggerReload();
       this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.EditItem'));
     } finally {
       this.spinnerLoadingState.setState('show', false);
     }
+  }
+
+  private lookupTrackingItem(source: CollectionItemModel): Observable<CollectionItemModel | undefined> {
+    const primary = [{ source: source.externalProvider, id: source.externalItemId }];
+    const identities = mergeExternalIds(primary, source.externalIds) ?? primary;
+    const requests = [];
+    let batchSize = MAX_COLLECTION_MATCHED_ITEM_IDENTITIES;
+    for (let offset = 0; offset < identities.length;) {
+      const request: CollectionMatchedItemsApiRequestModel = {
+        identities: identities.slice(offset, offset + batchSize),
+        limit: 1,
+        filters: { listType: 'tracking', shared: 'mine' },
+      };
+      // Long or multibyte IDs can exceed nginx's body limit before reaching the API's count limit.
+      if (request.identities.length > 1 && new Blob([JSON.stringify(request)]).size > MAX_TRACKER_LOOKUP_BODY_BYTES) {
+        batchSize = Math.ceil(request.identities.length / 2);
+        continue;
+      }
+      requests.push(this.api.getMatchedItems(request));
+      offset += request.identities.length;
+    }
+    return forkJoin(requests).pipe(
+      map((pages) => {
+        let match: CollectionItemModel | undefined;
+        for (const { items, page } of pages) {
+          if (page.hasMore) return undefined;
+          for (const tracker of items) {
+            if (
+              tracker.contentType !== source.contentType ||
+              !tracker.hash ||
+              (match && !this.sameTracker(match, tracker))
+            )
+              return undefined;
+            match = tracker;
+          }
+        }
+        return match;
+      })
+    );
+  }
+
+  private sameTracker(current: CollectionItemModel, expected: CollectionItemModel): boolean {
+    return (
+      current.externalProvider === expected.externalProvider &&
+      current.externalItemId === expected.externalItemId &&
+      current.hash === expected.hash
+    );
+  }
+
+  private async findTrackingItem(source: CollectionItemModel): Promise<CollectionItemModel | undefined> {
+    this.spinnerLoadingState.setState('show', true);
+    const tracker = await firstValueFrom(
+      this.lookupTrackingItem(source).pipe(
+        catchError(() => of(undefined)),
+        finalize(() => this.spinnerLoadingState.setState('show', false))
+      )
+    );
+    if (this.destroyRef.destroyed || this.collectionItem() !== source) return;
+    if (!tracker) this.toastState.setState('message', this.translations.trackingMatchError());
+    return tracker;
+  }
+
+  private runTrackingDelete(request: Observable<void>): Observable<boolean> {
+    this.spinnerLoadingState.setState('show', true);
+    return request.pipe(
+      map(() => true),
+      catchError(() => {
+        this.toastState.setState('message', this.translations.trackingMatchError());
+        return of(false);
+      }),
+      finalize(() => this.spinnerLoadingState.setState('show', false))
+    );
   }
 
   protected async onOpenInTracking(): Promise<void> {
@@ -923,28 +998,10 @@ export class ItemDialog implements OnInit {
       return;
     }
 
-    const libraryItem = this.collectionItem();
-    const identities =
-      libraryItem.externalIds && libraryItem.externalIds.length > 0
-        ? libraryItem.externalIds
-        : [{ source: libraryItem.externalProvider, id: libraryItem.externalItemId }];
-
-    this.spinnerLoadingState.setState('show', true);
-    try {
-      const response = await firstValueFrom(
-        this.api.getMatchedItems({
-          identities,
-          limit: 1,
-          filters: { listType: 'tracking', shared: 'mine' },
-        })
-      );
-      const trackingItem = response.items[0];
-      if (!trackingItem) return;
-      this.portal.closeAll();
-      setCollectionItemQuery(this.router, trackingItem, this.collectionItem().listType);
-    } finally {
-      this.spinnerLoadingState.setState('show', false);
-    }
+    const trackingItem = await this.findTrackingItem(this.collectionItem());
+    if (!trackingItem) return;
+    this.portal.closeAll();
+    setCollectionItemQuery(this.router, trackingItem, this.collectionItem().listType);
   }
 
   protected async onRemoveFromTracking(): Promise<void> {
@@ -956,9 +1013,15 @@ export class ItemDialog implements OnInit {
     ) {
       return;
     }
-    const item = this.collectionItem();
-    const trackerHash = this.trackingHash();
-    if (!trackerHash) return;
+    const expected = this.trackingItem();
+    if (!expected?.hash) return;
+    const sourceItem = this.collectionItem();
+    const item = await this.findTrackingItem(sourceItem);
+    if (!item) return;
+    if (!this.sameTracker(item, expected)) {
+      this.toastState.setState('message', this.translations.trackingMatchError());
+      return;
+    }
 
     this.confirm
       .open(this.ngxSignalTranslate.translate('Confirm.Delete', { name: item.title }), {
@@ -967,26 +1030,28 @@ export class ItemDialog implements OnInit {
         actionLabel: this.ngxSignalTranslate.translate('DeleteFromTracking'),
       })
       .pipe(
-        mergeMap((confirmed) => {
-          if (confirmed) {
-            this.spinnerLoadingState.setState('show', true);
-            return this.api
-              .deleteByExternalId(item.externalProvider, item.externalItemId, trackerHash, undefined, 'tracking')
-              .pipe(
-                map(() => confirmed),
-                finalize(() => this.spinnerLoadingState.setState('show', false))
-              );
-          }
-          return of(confirmed);
-        }),
+        mergeMap((confirmed) =>
+          confirmed && this.collectionItem() === sourceItem
+            ? this.runTrackingDelete(
+                this.api.deleteByExternalId(
+                  item.externalProvider,
+                  item.externalItemId,
+                  item.hash,
+                  undefined,
+                  'tracking',
+                  sourceItem
+                )
+              )
+            : of(false)
+        ),
         takeUntilDestroyed(this.destroyRef)
       )
       .subscribe((confirmed) => {
         if (confirmed) {
           this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.DeleteItem'));
-          this.collectionService.deleteCollectionItem({ ...item, listType: 'tracking' }, undefined, 'tracking');
-          this.trackingExists.set(false);
-          this.trackingHash.set(undefined);
+          this.collectionService.deleteCollectionItem(item, undefined, 'tracking');
+          this.setTrackingItem(undefined);
+          if (this.finished()) this.collectionItem.update((source) => ({ ...source, watched: false }));
           this.collectionService.triggerReload();
         }
       });
@@ -994,41 +1059,56 @@ export class ItemDialog implements OnInit {
 
   protected async onMarkAsUnfinished(): Promise<void> {
     if (!this.featurePreferences().tracking || !this.permissionWatch() || !this.finished()) return;
-    this.spinnerLoadingState.setState('show', true);
-    try {
-      const sourceItem = this.collectionItem();
-      await firstValueFrom(
-        this.api.deleteCompletedItemByExternalId(sourceItem.externalProvider, sourceItem.externalItemId)
-      );
-      const updatedSource = { ...sourceItem, watched: false };
-      if (sourceItem.contentType === 'movie') {
-        this.collectionService.deleteCollectionItem({ ...sourceItem, listType: 'tracking' }, undefined, 'tracking');
-      } else if (sourceItem.contentType === 'book' || sourceItem.contentType === 'album') {
-        this.collectionService.updateCollectionItem(
-          { ...sourceItem, listType: 'tracking' },
-          { ...sourceItem, listType: 'tracking', watched: false, watchedAt: null },
-          undefined,
-          'tracking'
-        );
+    const sourceItem = this.collectionItem();
+    const expected = this.trackingItem();
+    const tracker = await this.findTrackingItem(sourceItem);
+    if (!tracker) return;
+    if (tracker.watched) {
+      if (!expected || !this.sameTracker(tracker, expected)) {
+        this.toastState.setState('message', this.translations.trackingMatchError());
+        return;
       }
-      this.collectionService.updateCollectionItem(
-        sourceItem,
-        updatedSource,
-        updatedSource.ownerShareCode,
-        updatedSource.listType
+      const cleared = await firstValueFrom(
+        this.runTrackingDelete(
+          this.api.deleteCompletedItemByExternalId(
+            tracker.externalProvider,
+            tracker.externalItemId,
+            tracker.hash,
+            sourceItem
+          )
+        )
       );
-      this.collectionService.triggerReload();
-      this.collectionItem.set(updatedSource);
-      this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.EditItem'));
-    } finally {
-      this.spinnerLoadingState.setState('show', false);
+      if (!cleared) return;
     }
+    if (sourceItem.contentType === 'movie' && tracker.watched) {
+      this.collectionService.deleteCollectionItem(tracker, undefined, 'tracking');
+      this.setTrackingItem(undefined);
+    } else {
+      // Clearing completion returns 204, not the surviving tracker's new hash.
+      const current = tracker.watched ? await this.findTrackingItem(sourceItem) : tracker;
+      if (!current) {
+        this.collectionService.triggerReload();
+        return;
+      }
+      this.setTrackingItem(current);
+      this.collectionService.updateCollectionItem(tracker, current, undefined, 'tracking');
+    }
+    const updatedSource = { ...sourceItem, watched: this.inFinished() };
+    this.collectionService.updateCollectionItem(
+      sourceItem,
+      updatedSource,
+      updatedSource.ownerShareCode,
+      updatedSource.listType
+    );
+    this.collectionService.triggerReload();
+    this.collectionItem.set(updatedSource);
+    this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.EditItem'));
   }
 
   protected async onMarkAsFavorite(): Promise<void> {
     if (!this.ownershipItem() || this.collectionItem().favorite) return;
     await this.doSave(
-      { ...this.buildItemFromForm(), favorite: true },
+      { ...toCollectionItemChange(this.collectionItem()), favorite: true },
       this.ngxSignalTranslate.translate('Toast.FavoriteAdded')
     );
   }
@@ -1036,57 +1116,64 @@ export class ItemDialog implements OnInit {
   protected async onRemoveFavorite(): Promise<void> {
     if (!this.ownershipItem()) return;
     await this.doSave(
-      { ...this.buildItemFromForm(), favorite: false },
+      { ...toCollectionItemChange(this.collectionItem()), favorite: false },
       this.ngxSignalTranslate.translate('Toast.FavoriteRemoved')
     );
   }
 
+  private onSeriesSaved(
+    seasons: TrackingSeasonMetadataModel[],
+    item: CollectionItemModel,
+    episodes?: TrackingCompletedEpisodeModel[]
+  ): void {
+    const previousHash = this.seriesSeasonsHash();
+    this.seriesSeasons.set(seasons);
+    this.seriesSeasonsHash.set(item.hash);
+    this.seriesSeasonsLoading.set(false);
+    this.applySyncedCollectionItem(item);
+    if (episodes || (previousHash && this.completedEpisodesHash() === previousHash)) {
+      this.completedEpisodes.set(episodes ?? episodesInSeasons(this.completedEpisodes(), seasons));
+      this.completedEpisodesHash.set(item.hash);
+    } else {
+      this.completedEpisodesHash.set(undefined);
+      this.loadCompletedEpisodes();
+    }
+    this.collectionService.triggerReload();
+  }
+
   protected onManageSeriesMetadata(): void {
-    if (!this.tracking() || !this.permissionUpdate()) return;
-    let collectionItem = this.collectionItem();
-    const providerInputs =
-      collectionItem.externalProvider === 'omdb'
-        ? {}
-        : { externalProvider: collectionItem.externalProvider, externalItemId: collectionItem.externalItemId };
+    if (!this.tracking() || !this.series() || !this.permissionUpdate()) return;
+    const initialHash = this.seriesSeasonsHash();
+    if (!initialHash) return this.loadSeriesSeasons(true);
+    const collectionItem = this.collectionItem();
     this.portal.openStacked(SeriesSeasonMetadataDialog, {
       imdbId: collectionItem.IMDbId,
       itemTitle: collectionItem.title,
-      ...providerInputs,
+      externalProvider: collectionItem.externalProvider,
+      externalItemId: collectionItem.externalItemId,
       ...(collectionItem.ownerShareCode ? { ownerShareCode: collectionItem.ownerShareCode } : {}),
       canUpdate: this.permissionUpdate(),
+      initialHash,
       initialSeasons: this.seriesSeasons(),
-      saved: (seasons: TrackingSeasonMetadataModel[], item?: CollectionItemModel) => {
-        this.seriesSeasons.set(seasons);
-        if (item) {
-          collectionItem = item;
-          this.applySyncedCollectionItem(item);
-        }
-        this.collectionService.triggerReload();
-      },
+      saved: this.onSeriesSaved.bind(this),
     });
   }
 
   protected onManageCompletedEpisodes(): void {
     if (!this.tracking() || !this.permissionUpdate()) return;
-    let collectionItem = this.collectionItem();
-    const providerInputs =
-      collectionItem.externalProvider === 'omdb'
-        ? {}
-        : { externalProvider: collectionItem.externalProvider, externalItemId: collectionItem.externalItemId };
+    const collectionItem = this.collectionItem();
     this.portal.openStacked(CompletedEpisodesDialog, {
       imdbId: collectionItem.IMDbId,
       itemTitle: collectionItem.title,
       canUpdate: this.permissionUpdate(),
-      ...providerInputs,
+      externalProvider: collectionItem.externalProvider,
+      externalItemId: collectionItem.externalItemId,
       ...(collectionItem.ownerShareCode ? { ownerShareCode: collectionItem.ownerShareCode } : {}),
-      saved: (completedEpisodes: TrackingCompletedEpisodeModel[], item?: CollectionItemModel) => {
-        this.completedEpisodes.set(completedEpisodes);
-        if (item) {
-          collectionItem = item;
-          this.applySyncedCollectionItem(item);
-        }
-        this.collectionService.triggerReload();
-      },
+      saved: (
+        episodes: TrackingCompletedEpisodeModel[],
+        item: CollectionItemModel,
+        seasons: TrackingSeasonMetadataModel[]
+      ) => this.onSeriesSaved(seasons, item, episodes),
     });
   }
 }

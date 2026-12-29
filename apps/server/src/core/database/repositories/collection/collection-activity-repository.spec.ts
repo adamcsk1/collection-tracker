@@ -26,7 +26,7 @@ const item: CollectionItemChangeApiModel = {
 describe('collection activity', () => {
   it('uses the stored calendar date consistently for offset timestamps', () => {
     const database = getDatabase();
-    insertCollectionItem(database, 'user', 'hash', item, 'tracking', '2026-02-01T00:30:00+02:00');
+    insertCollectionItem(database, 'user', 'hash', item, 'tracking', { watchedAt: '2026-02-01T00:30:00+02:00' });
     const activity = getCollectionActivity(database, 'user', 2026);
     expect(activity.months[0].count).toBe(0);
     expect(activity.months[1].count).toBe(1);
@@ -49,16 +49,15 @@ describe('collection activity', () => {
   it('counts own plans once across lists and completion by date, not release year', () => {
     const database = getDatabase();
     insertCollectionItem(database, 'user', 'hash', { ...item, plannedYear: 2026 });
-    insertCollectionItem(database, 'user', 'hash', { ...item, plannedYear: 2026 }, 'tracking', '2026-02-01');
-    insertCollectionItem(database, 'other', 'hash', { ...item, plannedYear: 2026 }, 'tracking', '2026-02-01');
-    insertCollectionItem(
-      database,
-      'user',
-      'hash',
-      { ...item, externalItemId: 'tt7654321' },
-      'tracking',
-      '2025-12-31 23:59:59'
-    );
+    insertCollectionItem(database, 'user', 'hash', { ...item, plannedYear: 2026 }, 'tracking', {
+      watchedAt: '2026-02-01',
+    });
+    insertCollectionItem(database, 'other', 'hash', { ...item, plannedYear: 2026 }, 'tracking', {
+      watchedAt: '2026-02-01',
+    });
+    insertCollectionItem(database, 'user', 'hash', { ...item, externalItemId: 'tt7654321' }, 'tracking', {
+      watchedAt: '2025-12-31 23:59:59',
+    });
     const data = getCollectionActivity(database, 'user', 2026);
     expect(data).toMatchObject({ planned: 1, completed: 1, inProgress: 0 });
     expect(data.months).toHaveLength(12);
@@ -81,12 +80,16 @@ describe('collection activity', () => {
       database,
       'user',
       'hash',
-      { ...item, externalProvider: 'openlibrary', externalItemId: 'OL2W', contentType: 'book' },
+      {
+        ...item,
+        externalProvider: 'openlibrary',
+        externalItemId: 'OL2W',
+        contentType: 'book',
+        progressCurrent: 5,
+        progressTotal: 20,
+      },
       'tracking',
-      null,
-      undefined,
-      5,
-      20
+      { watchedAt: null }
     );
     expect(getCollectionActivity(database, 'user', 2026).inProgress).toBe(2);
     expect(getCollectionActivity(database, 'user', 2025).inProgress).toBe(2);
@@ -94,14 +97,9 @@ describe('collection activity', () => {
   it('deduplicates plans after other filters and cursor-pages matching titles', () => {
     const database = getDatabase();
     insertCollectionItem(database, 'user', 'hash', { ...item, plannedYear: 2026 });
-    insertCollectionItem(
-      database,
-      'user',
-      'hash',
-      { ...item, plannedYear: 2026, favorite: true },
-      'tracking',
-      '2026-03-01'
-    );
+    insertCollectionItem(database, 'user', 'hash', { ...item, plannedYear: 2026, favorite: true }, 'tracking', {
+      watchedAt: '2026-03-01',
+    });
     insertCollectionItem(database, 'user', 'hash', {
       ...item,
       plannedYear: 2026,
@@ -132,15 +130,10 @@ describe('collection activity', () => {
   });
   it('uses half-open month boundaries and excludes other owners', () => {
     const database = getDatabase();
-    insertCollectionItem(database, 'user', 'hash', item, 'tracking', '2026-02-01 00:00:00');
-    insertCollectionItem(
-      database,
-      'user',
-      'hash',
-      { ...item, externalItemId: 'tt7654321' },
-      'tracking',
-      '2026-03-01 00:00:00'
-    );
+    insertCollectionItem(database, 'user', 'hash', item, 'tracking', { watchedAt: '2026-02-01 00:00:00' });
+    insertCollectionItem(database, 'user', 'hash', { ...item, externalItemId: 'tt7654321' }, 'tracking', {
+      watchedAt: '2026-03-01 00:00:00',
+    });
     const page = searchCollectionItems(database, 'user', {
       limit: 50,
       filters: { activityYear: 2026, activityStatus: 'completed', activityMonth: 2 },

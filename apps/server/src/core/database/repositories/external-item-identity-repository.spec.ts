@@ -21,7 +21,7 @@ const insertItem = (usernameHash: string, canonicalItemId: string): void => {
         (username_hash, external_provider, external_item_id, canonical_item_id, list_type, title, title_lower, year, contributors, description, image, content_hash)
        VALUES (?, ?, ?, ?, 'library', 'Title', 'title', '2024', '', 'Plot', 'image', ?)`
     )
-    .run(usernameHash, 'omdb', canonicalItemId.replace(/^imdb:/, ''), canonicalItemId, canonicalItemId);
+    .run(usernameHash, 'omdb', canonicalItemId.replace(/^(?:imdb|omdb):/, ''), canonicalItemId, canonicalItemId);
 };
 
 describe('external-item-identity-repository', () => {
@@ -135,6 +135,28 @@ describe('external-item-identity-repository', () => {
     expect(resolveCanonicalItemId(db, 'user', 'omdb', 'temporary', [{ source: 'imdb', id: 'tt0133093' }])).toBe(
       'imdb:tt0133093'
     );
+  });
+
+  it('includes distinct saved primaries for each input identity even if its alias points elsewhere', () => {
+    const database = getDatabase();
+    insertUser('user');
+    insertUser('other');
+    database.exec(`
+      INSERT INTO collection_items
+        (username_hash, external_provider, external_item_id, canonical_item_id, list_type, title, title_lower, year, description, image, content_hash)
+      VALUES ('user', 'omdb', 'catalog/123', 'omdb:catalog/123', 'tracking', '', '', '', '', '', 'hash'),
+             ('user', 'omdb', 'catalog/123', 'omdb:catalog/123', 'up-next', '', '', '', '', '', 'hash'),
+             ('user', 'omdb', 'catalog/123', 'imdb:tt1234567', 'wishlist', '', '', '', '', '', 'hash'),
+             ('other', 'omdb', 'catalog/123', 'imdb:tt9999999', 'library', '', '', '', '', '', 'hash');
+    `);
+    upsertExternalItemIdentities(database, 'user', 'omdb:catalog/123', 'omdb', 'catalog/123');
+    expect(resolveCanonicalItemIds(database, 'user', 'omdb', 'catalog/123').sort()).toEqual([
+      'imdb:tt1234567',
+      'omdb:catalog/123',
+    ]);
+    expect(
+      resolveCanonicalItemIds(database, 'user', 'omdb', 'other', [{ source: 'omdb', id: 'catalog/123' }]).sort()
+    ).toEqual(['imdb:tt1234567', 'omdb:catalog/123', 'omdb:other']);
   });
 
   it('returns all mapped and inferred canonical candidates', () => {
@@ -262,6 +284,29 @@ describe('external-item-identity-repository', () => {
     ]);
   });
 
+  it('never reassigns an existing alias between equally strong canonical IDs', () => {
+    insertUser('user');
+    const db = getDatabase();
+    upsertExternalItemIdentities(db, 'user', 'imdb:tt1000002', 'omdb', 'tt1000002');
+    upsertExternalItemIdentities(db, 'user', 'imdb:tt1000001', 'omdb', 'tt1000001', [
+      { source: 'omdb', id: 'tt1000002' },
+    ]);
+    expect(resolveCanonicalItemId(db, 'user', 'omdb', 'tt1000002')).toBe('imdb:tt1000002');
+    expect(resolveCanonicalItemId(db, 'user', 'imdb', 'tt1000002')).toBe('imdb:tt1000002');
+  });
+
+  it('keeps an imported IMDb alias attached to the supplied provider canonical ID', () => {
+    const db = getDatabase();
+    insertUser('user');
+    const alias = { source: 'imdb', id: 'tt0133093' } as const;
+    upsertExternalItemIdentities(db, 'user', 'omdb:603', 'omdb', '603', [alias]);
+    expect(findExternalItemIdentitiesByCanonicalItemId(db, 'user', 'omdb:603')).toEqual([
+      alias,
+      { source: 'omdb', id: '603' },
+    ]);
+    expect(resolveCanonicalItemId(db, 'user', alias.source, alias.id)).toBe('omdb:603');
+  });
+
   it('merges primary mappings into upgraded alias canonical ids', () => {
     const db = getDatabase();
     insertUser('user');
@@ -280,6 +325,52 @@ describe('external-item-identity-repository', () => {
       canonical_item_id: 'imdb:tt0133093',
     });
     expect(resolveCanonicalItemId(db, 'user', 'omdb', 'temporary')).toBe('imdb:tt0133093');
+  });
+
+  it('upgrades the same primary across lists even when discovery metadata accompanies a new IMDb ID', () => {
+    insertUser('user');
+    const db = getDatabase();
+    insertItem('user', 'omdb:catalog/123');
+    upsertExternalItemIdentities(db, 'user', 'omdb:catalog/123', 'omdb', 'catalog/123');
+    const aliases = [
+      { source: 'imdb', id: 'tt1234567' },
+      { source: 'openlibrary', id: 'OL123W' },
+    ] as const;
+    const canonical = resolveCanonicalItemId(db, 'user', 'omdb', 'catalog/123', [...aliases]);
+    const revision = () => db.prepare('SELECT tracking_revision FROM collection_items').pluck().get();
+    const before = revision();
+    upsertExternalItemIdentities(db, 'user', canonical, 'omdb', 'catalog/123', [...aliases]);
+    const after = revision();
+    expect(after).not.toBe(before);
+    upsertExternalItemIdentities(db, 'user', canonical, 'omdb', 'catalog/123', [...aliases]);
+    expect(revision()).toBe(after);
+    expect(canonical).toBe('imdb:tt1234567');
+    expect(db.prepare('SELECT canonical_item_id FROM collection_items').pluck().all()).toEqual([canonical]);
+    expect(findExternalItemIdentitiesByCanonicalItemId(db, 'user', canonical)).toEqual([
+      aliases[0],
+      { source: 'omdb', id: 'catalog/123' },
+      aliases[1],
+    ]);
+  });
+
+  it('does not use a new IMDb ID to merge two mappings linked by discovery metadata', () => {
+    insertUser('user');
+    const db = getDatabase();
+    const work = { source: 'openlibrary', id: 'OL123W' } as const;
+    for (const id of ['first', 'second']) {
+      insertItem('user', `omdb:${id}`);
+      upsertExternalItemIdentities(db, 'user', `omdb:${id}`, 'omdb', id, id === 'second' ? [work] : []);
+    }
+    upsertExternalItemIdentities(db, 'user', 'imdb:tt1234567', 'omdb', 'first', [
+      work,
+      { source: 'imdb', id: 'tt1234567' },
+    ]);
+    expect(resolveCanonicalItemId(db, 'user', 'omdb', 'first')).toBe('omdb:first');
+    expect(resolveCanonicalItemId(db, 'user', work.source, work.id)).toBe('omdb:second');
+    expect(db.prepare('SELECT canonical_item_id FROM collection_items ORDER BY id').pluck().all()).toEqual([
+      'omdb:first',
+      'omdb:second',
+    ]);
   });
 
   it('rewrites all identities under a weaker canonical when a stronger imdb canonical arrives', () => {

@@ -1,17 +1,16 @@
 import { API_PREFIX } from '@shared/constants/api-const';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
 import {
   deleteCollectionItemByExternalId,
-  findCollectionItemByCanonicalItemId,
-  findCollectionItemByExternalId,
+  findCollectionItemByExternalIdOrCanonicalItemId,
 } from '../core/database/repositories/collection';
-import { resolveCanonicalItemId } from '../core/database/repositories/external-item-identity-repository';
+import { getApiItemHash } from '../core/database/repositories/collection/collection-mapper';
 import { canAccessShare } from '../core/database/repositories/share-repository';
-import { findUserByShareCode } from '../core/database/repositories/user-repository';
+import { resolveCollectionOwner } from '../core/utils/collection-item-share-target-util';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
+import { isValidCollectionIdentity } from '../core/utils/collection-item-util';
 import { parseListType } from '../core/utils/query-parse-util';
 
 export const register = (app: FastifyInstance): void => {
@@ -20,58 +19,56 @@ export const register = (app: FastifyInstance): void => {
     { preHandler: jwtGuard },
     withErrorHandler(async (request, response) => {
       const { externalIdentitySource, externalIdentityId } = request.params as Record<string, string>;
-      const { hash } = request.query as Record<string, unknown> as { hash: string };
-      if (typeof hash !== 'string' || !isExternalItemIdentitySourceName(externalIdentitySource)) {
+      const query = request.query as Record<string, unknown>;
+      const { hash, ownerShareCode } = query;
+      const listType = query.listType === undefined ? 'library' : parseListType(query.listType);
+      if (
+        typeof hash !== 'string' ||
+        !listType ||
+        !isValidCollectionIdentity(externalIdentitySource, externalIdentityId) ||
+        Object.keys(query).some((key) => !['hash', 'ownerShareCode', 'listType'].includes(key))
+      ) {
         return response.code(400).send();
       }
 
       const db = getDatabase();
-      const query = request.query as Record<string, unknown>;
-      const listType = parseListType(query.listType) ?? 'library';
-      const ownerHash =
-        typeof query.ownerShareCode === 'string'
-          ? findUserByShareCode(db, query.ownerShareCode)?.username_hash
-          : request.usernameHash;
-      if (!ownerHash) {
-        return response.code(404).send();
-      }
+      const ownerHash = resolveCollectionOwner(db, request.usernameHash, ownerShareCode);
+      if (typeof ownerHash === 'number') return response.code(ownerHash).send();
 
-      const canonicalItemId = resolveCanonicalItemId(db, ownerHash, externalIdentitySource, externalIdentityId);
-      const existingItem =
-        findCollectionItemByCanonicalItemId(db, ownerHash, canonicalItemId, listType) ??
-        findCollectionItemByExternalId(db, ownerHash, externalIdentitySource, externalIdentityId, listType);
-
-      if (!existingItem) {
-        return response.code(404).send();
-      }
-
-      if (
-        !canAccessShare(
-          db,
-          request.usernameHash,
-          ownerHash,
-          existingItem.list_type,
-          existingItem.content_type,
-          'delete',
-          existingItem.id
-        )
-      ) {
-        return response.code(403).send();
-      }
-
-      if (existingItem.content_hash !== hash) {
-        return response.code(409).send();
-      }
-
-      deleteCollectionItemByExternalId(
-        db,
-        ownerHash,
-        existingItem.external_provider,
-        existingItem.external_item_id ?? existingItem.imdb_id ?? '',
-        listType
-      );
-
-      response.code(204).send();
+      const status = db
+        .transaction(() => {
+          const existingItem = findCollectionItemByExternalIdOrCanonicalItemId(
+            db,
+            ownerHash,
+            externalIdentitySource,
+            externalIdentityId,
+            listType
+          );
+          if (!existingItem) return 404;
+          if (
+            !canAccessShare(
+              db,
+              request.usernameHash,
+              ownerHash,
+              listType,
+              existingItem.content_type,
+              'delete',
+              existingItem.id
+            )
+          )
+            return 403;
+          if (getApiItemHash(existingItem) !== hash) return 409;
+          deleteCollectionItemByExternalId(
+            db,
+            ownerHash,
+            existingItem.external_provider,
+            existingItem.external_item_id ?? existingItem.imdb_id ?? '',
+            listType
+          );
+          return 204;
+        })
+        .immediate();
+      response.code(status).send();
     })
   );
 };

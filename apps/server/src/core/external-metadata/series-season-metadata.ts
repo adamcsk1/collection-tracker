@@ -1,3 +1,4 @@
+import type { SeriesSeasonMetadata } from '@node/models/external-metadata-runtime-model';
 import { hasSeasonMetadata } from '@node/utils/has-season-metadata-util';
 import { TrackingSeasonMetadataModel } from '@shared/models/api-model';
 import { getExternalMetadataProviderByName } from './external-metadata-provider-factory';
@@ -5,9 +6,9 @@ import { getExternalMetadataProviderByName } from './external-metadata-provider-
 export const fetchSeriesSeasonMetadata = async (
   externalProvider: string,
   externalItemId: string
-): Promise<TrackingSeasonMetadataModel[]> => {
+): Promise<SeriesSeasonMetadata> => {
   const provider = getExternalMetadataProviderByName(externalProvider);
-  return provider && hasSeasonMetadata(provider) ? provider.getSeriesSeasons(externalItemId) : [];
+  return provider && hasSeasonMetadata(provider) ? provider.getSeriesSeasons(externalItemId) : { seasons: [] };
 };
 
 export const tryFetchSeriesSeasonMetadata = async (
@@ -15,7 +16,7 @@ export const tryFetchSeriesSeasonMetadata = async (
   externalItemId: string
 ): Promise<TrackingSeasonMetadataModel[]> => {
   try {
-    return await fetchSeriesSeasonMetadata(externalProvider, externalItemId);
+    return (await fetchSeriesSeasonMetadata(externalProvider, externalItemId)).seasons;
   } catch {
     return [];
   }

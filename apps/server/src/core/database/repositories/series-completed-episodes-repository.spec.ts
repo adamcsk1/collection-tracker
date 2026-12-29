@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getDatabase } from '../database';
 import {
+  clearCompletedEpisodesByItemId,
   deleteCompletedEpisodes,
   deleteCompletedEpisodesByExternalId,
   deleteCompletedEpisodesOutsideSeasons,
@@ -83,6 +84,28 @@ describe('series-completed-episodes-repository', () => {
     expect(findLastCompletedEpisode(db, usernameHash, imdbId)).toBeNull();
   });
 
+  it('records an explicit empty progress save even when no episode was previously watched', () => {
+    const db = getDatabase();
+    const revision = db.prepare('SELECT tracking_revision, progress_revision FROM collection_items');
+    const before = revision.get() as { tracking_revision: number; progress_revision: number };
+    expect(replaceCompletedEpisodesByExternalId(db, usernameHash, 'omdb', imdbId, [])).toEqual([]);
+    expect(revision.get()).toEqual({
+      tracking_revision: before.tracking_revision + 1,
+      progress_revision: before.progress_revision + 1,
+    });
+  });
+
+  it('counts cleared episodes only once but advances the revision on each clear', () => {
+    const db = getDatabase();
+    const itemId = db.prepare('SELECT id FROM collection_items').pluck().get() as number;
+    replaceCompletedEpisodesByExternalId(db, usernameHash, 'omdb', imdbId, [{ season: 1, episode: 1 }]);
+    const revision = db.prepare('SELECT progress_revision FROM collection_items').pluck();
+    const before = revision.get() as number;
+    expect(clearCompletedEpisodesByItemId(db, itemId)).toBe(true);
+    expect(clearCompletedEpisodesByItemId(db, itemId)).toBe(false);
+    expect(revision.get()).toBe(before + 2);
+  });
+
   it('supports completed episode operations through canonical aliases', () => {
     const db = getDatabase();
 
@@ -91,9 +114,27 @@ describe('series-completed-episodes-repository', () => {
     );
     expect(findCompletedEpisodesByExternalId(db, usernameHash, 'omdb', imdbId)).toHaveLength(1);
     expect(findLastCompletedEpisodeByExternalId(db, usernameHash, 'omdb', imdbId)).toEqual({ season: 1, episode: 1 });
-    expect(
-      markAllEpisodesCompletedByExternalId(db, usernameHash, 'omdb', imdbId, [{ season: 4, episodes: 2 }])
-    ).toHaveLength(2);
+    const complete = () =>
+      markAllEpisodesCompletedByExternalId(db, usernameHash, 'omdb', imdbId, [{ season: 4, episodes: 2 }]);
+    expect(complete()).toBeNull();
+    expect(findCompletedEpisodes(db, usernameHash, imdbId)).toEqual([{ season: 1, episode: 1 }]);
+    deleteCompletedEpisodesByExternalId(db, usernameHash, 'omdb', imdbId);
+    const completedEpisodes = [
+      { season: 4, episode: 1 },
+      { season: 4, episode: 2 },
+    ];
+    expect(complete()).toEqual({ completedEpisodes, changed: true });
+    const revision = db.prepare('SELECT tracking_revision FROM collection_items').pluck();
+    const before = revision.get();
+    expect(complete()).toEqual({ completedEpisodes, changed: false });
+    expect(revision.get()).toBe(before);
+    db.prepare('UPDATE series_completed_episodes SET season = 3 WHERE episode = 1').run();
+    expect(complete()).toBeNull();
+    expect(findCompletedEpisodes(db, usernameHash, imdbId)).toEqual([
+      { season: 3, episode: 1 },
+      { season: 4, episode: 2 },
+    ]);
+    replaceCompletedEpisodesByExternalId(db, usernameHash, 'omdb', imdbId, completedEpisodes);
     expect(
       deleteCompletedEpisodesOutsideSeasonsByExternalId(db, usernameHash, 'omdb', imdbId, [{ season: 4, episodes: 1 }])
     ).toEqual([{ season: 4, episode: 1 }]);
@@ -110,6 +151,12 @@ describe('series-completed-episodes-repository', () => {
 
     expect(findCompletedEpisodes(db, usernameHash, 'missing')).toEqual([]);
     expect(findCompletedEpisodesByExternalId(db, usernameHash, 'omdb', 'tt9999999')).toEqual([]);
+    expect(
+      markAllEpisodesCompletedByExternalId(db, usernameHash, 'omdb', 'tt9999999', [{ season: 1, episodes: 1 }])
+    ).toEqual({
+      completedEpisodes: [],
+      changed: false,
+    });
     expect(findLastCompletedEpisode(db, usernameHash, 'missing')).toBeNull();
     expect(findLastCompletedEpisodeByExternalId(db, usernameHash, 'omdb', 'tt9999999')).toBeNull();
     expect(replaceCompletedEpisodes(db, usernameHash, 'missing', [])).toEqual([]);

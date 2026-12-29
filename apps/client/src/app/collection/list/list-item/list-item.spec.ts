@@ -114,14 +114,18 @@ describe('ListItem', () => {
     expect(collectionState.state.searchText()).toBe('query');
   });
 
-  it('writes the opened item to the query string', () => {
-    fixture.componentRef.setInput('collectionItem', { ...buildItem('Sample', ['#action']), externalItemId: 'tt1' });
-    fixture.detectChanges();
+  it('writes the opened item and its owner to the query string', async () => {
+    fixture.componentRef.setInput('collectionItem', {
+      ...buildItem('Sample', ['#action']),
+      externalItemId: 'tt1',
+      ownerShareCode: 'owner-code',
+    });
+    await fixture.whenStable();
 
     component['onOpenDetail']();
 
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: 'omdb:tt1' },
+      queryParams: { item: 'omdb:tt1', itemOwner: 'owner-code' },
       queryParamsHandling: 'merge',
     });
   });

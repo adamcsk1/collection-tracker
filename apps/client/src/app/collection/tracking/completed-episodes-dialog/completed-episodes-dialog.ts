@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import {
   ChangeDetectionStrategy,
   Component,
@@ -31,6 +32,7 @@ import { NgxSignalTranslateService } from 'ngx-signal-translate';
 import { firstValueFrom, forkJoin } from 'rxjs';
 
 import { SeriesSeasonMetadataDialog } from '../series-season-metadata-dialog/series-season-metadata-dialog';
+import { episodesInSeasons } from '../utils/tracking-progress-util';
 import { getOpenSeasons } from './utils/get-open-seasons-util';
 
 @Component({
@@ -52,9 +54,10 @@ export class CompletedEpisodesDialog implements OnInit {
   private readonly spinnerLoadingState = inject(spinnerLoadingStateToken);
   private readonly ngxSignalTranslate = inject(NgxSignalTranslateService);
   private readonly destroyRef = inject(DestroyRef);
-  private saveCompletedEpisodesQueue = Promise.resolve();
+  private saveQueue = Promise.resolve();
   private saveCompletedEpisodesVersion = 0;
-  private hasLocalCompletedEpisodeChanges = false;
+  private committed?: Pick<TrackingCompletedEpisodesApiResponseModel, 'completedEpisodes' | 'item'>;
+  private commitPending = false;
   private loadVersion = 0;
   public readonly imdbId = input<string | undefined>();
   public readonly externalProvider = input(DEFAULT_EXTERNAL_METADATA_PROVIDER);
@@ -63,7 +66,11 @@ export class CompletedEpisodesDialog implements OnInit {
   public readonly itemTitle = input('');
   public readonly canUpdate = input(true);
   public readonly saved = input<
-    (completedEpisodes: TrackingCompletedEpisodeModel[], item?: CollectionItemApiModel) => void
+    (
+      completedEpisodes: TrackingCompletedEpisodeModel[],
+      item: CollectionItemApiModel,
+      seasons: TrackingSeasonMetadataModel[]
+    ) => void
   >(() => undefined);
   public readonly closed = input<() => void>(() => this.portal.close(this.element.nativeElement));
   protected readonly translations = {
@@ -86,6 +93,7 @@ export class CompletedEpisodesDialog implements OnInit {
     saving: computed(() => this.ngxSignalTranslate.translate('EpisodeTracking.Saving')),
     saved: computed(() => this.ngxSignalTranslate.translate('EpisodeTracking.Saved')),
     saveError: computed(() => this.ngxSignalTranslate.translate('EpisodeTracking.SaveError')),
+    conflict: computed(() => this.ngxSignalTranslate.translate('Message.SeriesConflict')),
     progress: computed(() =>
       this.ngxSignalTranslate.translate('EpisodeTracking.Progress', {
         completed: `${this.completedCount()}`,
@@ -105,7 +113,10 @@ export class CompletedEpisodesDialog implements OnInit {
   protected readonly loading = signal(true);
   protected readonly supportsFetch = signal(false);
   protected readonly loadError = signal(false);
-  protected readonly saveStatus = signal<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  protected readonly saveStatus = signal<'idle' | 'saving' | 'saved' | 'error' | 'conflict'>('idle');
+  protected readonly canEdit = computed(
+    () => this.canUpdate() && !this.loading() && !this.loadError() && this.saveStatus() !== 'conflict'
+  );
   protected readonly seasonsMetadata = signal<TrackingSeasonMetadataModel[]>([]);
   protected readonly completedEpisodes = signal<TrackingCompletedEpisodeModel[]>([]);
   protected readonly completedSet = computed(() => {
@@ -131,7 +142,7 @@ export class CompletedEpisodesDialog implements OnInit {
     this.seasonProgress().reduce((total, season) => total + season.completed, 0)
   );
   protected readonly menuActions = computed<ActionMenuActionModel[]>(() => {
-    if (!this.canUpdate() || this.loading() || this.loadError()) return [];
+    if (!this.canEdit()) return [];
     const actions: ActionMenuActionModel[] = [];
     if (this.hasSeasonMetadata()) {
       if (!this.allEpisodesCompleted()) {
@@ -174,7 +185,7 @@ export class CompletedEpisodesDialog implements OnInit {
   public readonly canClose = async (): Promise<boolean> => {
     await this.waitForSaves();
     return (
-      this.saveStatus() !== 'error' ||
+      (this.saveStatus() !== 'error' && this.saveStatus() !== 'conflict') ||
       firstValueFrom(this.confirm.open(this.ngxSignalTranslate.translate('EpisodeTracking.CloseUnsaved')))
     );
   };
@@ -199,7 +210,7 @@ export class CompletedEpisodesDialog implements OnInit {
     return this.externalItemId() ?? this.imdbId() ?? '';
   }
 
-  protected loadData(item?: CollectionItemApiModel): void {
+  protected loadData(openMetadata = false): void {
     const version = ++this.loadVersion;
     this.loading.set(true);
     this.loadError.set(false);
@@ -219,14 +230,18 @@ export class CompletedEpisodesDialog implements OnInit {
       .subscribe({
         next: ({ seasons, completed }) => {
           if (version !== this.loadVersion) return;
-          this.seasonsMetadata.set(seasons.seasons);
-          if (!this.hasLocalCompletedEpisodeChanges) {
-            this.completedEpisodes.set(completed.completedEpisodes);
-            this.saveStatus.set('idle');
-          }
-          this.openSeasons.set(getOpenSeasons(this.seasonsMetadata(), this.completedSet()));
           this.loading.set(false);
-          if (item) this.saved()(this.completedEpisodes(), item);
+          if (!seasons.item?.hash || seasons.item.hash !== completed.item?.hash) {
+            this.loadError.set(true);
+            return;
+          }
+          this.seasonsMetadata.set(seasons.seasons);
+          this.committed = completed;
+          this.completedEpisodes.set(completed.completedEpisodes);
+          this.saveStatus.set('idle');
+          this.publishCommit();
+          this.openSeasons.set(getOpenSeasons(this.seasonsMetadata(), this.completedSet()));
+          if (openMetadata) this.openSeasonEditor();
         },
         error: () => {
           if (version !== this.loadVersion) return;
@@ -260,8 +275,7 @@ export class CompletedEpisodesDialog implements OnInit {
   }
 
   protected async onToggleEpisode(season: number, episode: number): Promise<void> {
-    if (!this.canUpdate()) return;
-    this.hasLocalCompletedEpisodeChanges = true;
+    if (!this.canEdit()) return;
     const key = `${season}-${episode}`;
     const currentCompleted = this.completedEpisodes();
     if (this.completedSet().has(key)) {
@@ -277,8 +291,7 @@ export class CompletedEpisodesDialog implements OnInit {
   }
 
   protected async onToggleSeason(season: number, episodesCount: number): Promise<void> {
-    if (!this.canUpdate()) return;
-    this.hasLocalCompletedEpisodeChanges = true;
+    if (!this.canEdit()) return;
     const currentCompleted = this.completedEpisodes();
     const seasonEpisodes: TrackingCompletedEpisodeModel[] = [];
     for (let episode = 1; episode <= episodesCount; episode++) {
@@ -312,49 +325,44 @@ export class CompletedEpisodesDialog implements OnInit {
         }
         return firstEpisode.episode - secondEpisode.episode;
       });
-    await this.queueCompletedEpisodesMutation(async () => {
-      const ownerShareCode = this.ownerShareCode();
-      const updateRequest = this.api.updateTrackingCompletedEpisodesByExternalId(
-        this.externalProvider(),
-        this.providerItemId(),
-        { completedEpisodes: episodes },
-        ownerShareCode,
-        { suppressErrorAlert: true }
-      );
-      return firstValueFrom(updateRequest);
-    });
-  }
-
-  private async queueCompletedEpisodesMutation(
-    action: () => Promise<TrackingCompletedEpisodesApiResponseModel>
-  ): Promise<TrackingCompletedEpisodesApiResponseModel> {
     const version = ++this.saveCompletedEpisodesVersion;
     this.saveStatus.set('saving');
-    const save = this.saveCompletedEpisodesQueue
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          const result = await action();
-          if (version === this.saveCompletedEpisodesVersion) {
-            this.applySavedCompletedEpisodes(result);
-            this.saveStatus.set('saved');
-          }
-          return result;
-        } catch (error) {
-          if (version === this.saveCompletedEpisodesVersion) this.saveStatus.set('error');
-          throw error;
+    const save = this.saveQueue.then(async () => {
+      try {
+        // The previous queued write may have advanced the hash since this draft was captured.
+        if (!this.committed || this.saveStatus() === 'conflict') throw new Error('No current episode baseline');
+        const result = await firstValueFrom(
+          this.api.updateTrackingCompletedEpisodesByExternalId(
+            this.externalProvider(),
+            this.providerItemId(),
+            { hash: this.committed.item.hash, completedEpisodes: episodes },
+            this.ownerShareCode(),
+            { suppressErrorAlert: true }
+          )
+        );
+        this.committed = result;
+        this.commitPending = true;
+        if (version === this.saveCompletedEpisodesVersion) {
+          this.completedEpisodes.set(result.completedEpisodes);
+          this.saveStatus.set('saved');
         }
-      });
-    this.saveCompletedEpisodesQueue = save.then(
-      () => undefined,
-      () => undefined
-    );
+      } catch (error) {
+        if (error instanceof HttpErrorResponse && error.status === 409) this.saveStatus.set('conflict');
+        else if (version === this.saveCompletedEpisodesVersion && this.saveStatus() !== 'conflict')
+          this.saveStatus.set('error');
+        throw error;
+      } finally {
+        if (version === this.saveCompletedEpisodesVersion) this.publishCommit();
+      }
+    });
+    this.saveQueue = save.catch(() => undefined);
     return save;
   }
 
-  private applySavedCompletedEpisodes(result: TrackingCompletedEpisodesApiResponseModel): void {
-    this.completedEpisodes.set(result.completedEpisodes);
-    this.saved()(result.completedEpisodes, result.item);
+  private publishCommit(): void {
+    if (!this.commitPending || !this.committed) return;
+    this.commitPending = false;
+    this.saved()(this.committed.completedEpisodes, this.committed.item, this.seasonsMetadata());
   }
 
   protected async onClose(): Promise<void> {
@@ -365,32 +373,49 @@ export class CompletedEpisodesDialog implements OnInit {
   private async waitForSaves(): Promise<void> {
     let pending: Promise<void>;
     do {
-      pending = this.saveCompletedEpisodesQueue;
+      pending = this.saveQueue;
       await pending;
-    } while (pending !== this.saveCompletedEpisodesQueue);
+    } while (pending !== this.saveQueue);
+    this.publishCommit();
   }
 
   protected async onRetrySave(): Promise<void> {
+    if (!this.canEdit() || this.saveStatus() !== 'error') return;
     await this.saveCompletedEpisodes().catch(() => undefined);
   }
 
   protected async onFetchMetadata(): Promise<void> {
-    if (!this.canUpdate() || !this.supportsFetch() || this.loading()) return;
+    if (!this.canEdit() || !this.supportsFetch()) return;
     this.loading.set(true);
-    try {
-      const result = await firstValueFrom(
-        this.api.refreshTrackingSeasonsByExternalId(
-          this.externalProvider(),
-          this.providerItemId(),
-          this.ownerShareCode()
-        )
-      );
-      this.hasLocalCompletedEpisodeChanges = false;
-      this.loadData(result.item);
-    } catch {
-      this.loading.set(false);
-      this.loadError.set(true);
-    }
+    this.saveQueue = this.saveQueue.then(async () => {
+      try {
+        const result = await firstValueFrom(
+          this.api.refreshTrackingSeasonsByExternalId(
+            this.externalProvider(),
+            this.providerItemId(),
+            this.ownerShareCode()
+          )
+        );
+        this.onMetadataSaved(result.seasons, result.item, result.completedEpisodes);
+      } catch {
+        this.loading.set(false);
+        this.loadError.set(true);
+      }
+    });
+    await this.saveQueue;
+  }
+
+  private onMetadataSaved(
+    seasons: TrackingSeasonMetadataModel[],
+    item: CollectionItemApiModel,
+    refreshedEpisodes?: TrackingCompletedEpisodeModel[]
+  ): void {
+    this.seasonsMetadata.set(seasons);
+    // Closing before a successful reload must not publish a discarded draft or episodes the server pruned.
+    const completedEpisodes = refreshedEpisodes ?? episodesInSeasons(this.committed?.completedEpisodes ?? [], seasons);
+    this.committed = { completedEpisodes, item };
+    this.commitPending = true;
+    this.loadData();
   }
 
   protected onMenuAction(action: string): void {
@@ -400,35 +425,38 @@ export class CompletedEpisodesDialog implements OnInit {
   }
 
   protected async onManageSeasonMetadata(): Promise<void> {
-    if (!this.canUpdate()) return;
+    if (!this.canEdit()) return;
     await this.waitForSaves();
+    if (!this.canEdit()) return;
     if (this.saveStatus() === 'error') {
       const discard = await firstValueFrom(
         this.confirm.open(this.ngxSignalTranslate.translate('EpisodeTracking.DiscardForMetadata'))
       );
       if (!discard) return;
-      this.hasLocalCompletedEpisodeChanges = false;
       this.saveStatus.set('idle');
-      this.loadData();
+      this.loadData(true);
+      return;
     }
+    this.openSeasonEditor();
+  }
+
+  private openSeasonEditor(): void {
+    if (!this.committed) return;
     this.portal.openStacked(SeriesSeasonMetadataDialog, {
       imdbId: this.imdbId(),
       externalProvider: this.externalProvider(),
       externalItemId: this.providerItemId(),
       ...(this.ownerShareCode() ? { ownerShareCode: this.ownerShareCode() } : {}),
+      initialHash: this.committed.item.hash,
       initialSeasons: this.seasonsMetadata(),
       itemTitle: this.itemTitle(),
       canUpdate: this.canUpdate(),
-      saved: (seasons: TrackingSeasonMetadataModel[], item?: CollectionItemApiModel) => {
-        this.seasonsMetadata.set(seasons);
-        this.hasLocalCompletedEpisodeChanges = false;
-        this.loadData(item);
-      },
+      saved: this.onMetadataSaved.bind(this),
     });
   }
 
   protected async onMarkAllEpisodesCompleted(): Promise<void> {
-    if (!this.canUpdate()) return;
+    if (!this.canEdit()) return;
     if (!this.hasSeasonMetadata()) {
       this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SetSeasonMetadataFirst'));
       return;
@@ -436,9 +464,8 @@ export class CompletedEpisodesDialog implements OnInit {
     const confirmed = await firstValueFrom(
       this.confirm.open(this.ngxSignalTranslate.translate('Confirm.MarkAllEpisodesCompleted'))
     );
-    if (!confirmed) return;
+    if (!confirmed || !this.canEdit()) return;
 
-    this.hasLocalCompletedEpisodeChanges = true;
     this.completedEpisodes.set(
       this.seasonsMetadata().flatMap((season) =>
         Array.from({ length: season.episodes }, (_episode, index) => ({ season: season.season, episode: index + 1 }))
@@ -446,31 +473,7 @@ export class CompletedEpisodesDialog implements OnInit {
     );
     this.spinnerLoadingState.setState('show', true);
     try {
-      const ownerShareCode = this.ownerShareCode();
-      await this.queueCompletedEpisodesMutation(() =>
-        ownerShareCode
-          ? firstValueFrom(
-              this.api.updateTrackingCompletedEpisodesByExternalId(
-                this.externalProvider(),
-                this.providerItemId(),
-                {
-                  completedEpisodes: this.seasonsMetadata().flatMap((season) =>
-                    Array.from({ length: season.episodes }, (_episode, index) => ({
-                      season: season.season,
-                      episode: index + 1,
-                    }))
-                  ),
-                },
-                ownerShareCode,
-                { suppressErrorAlert: true }
-              )
-            )
-          : firstValueFrom(
-              this.api.markAllTrackingCompletedByExternalId(this.externalProvider(), this.providerItemId(), {
-                suppressErrorAlert: true,
-              })
-            )
-      );
+      await this.saveCompletedEpisodes();
       this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.AllEpisodesMarkedCompleted'));
     } catch {
       return;
@@ -480,7 +483,7 @@ export class CompletedEpisodesDialog implements OnInit {
   }
 
   protected async onMarkAllEpisodesUncompleted(): Promise<void> {
-    if (!this.canUpdate()) return;
+    if (!this.canEdit()) return;
     const confirmed = await firstValueFrom(
       this.confirm.open(this.ngxSignalTranslate.translate('Confirm.MarkAllEpisodesUncompleted'), {
         destructive: true,
@@ -488,34 +491,12 @@ export class CompletedEpisodesDialog implements OnInit {
         actionLabel: this.translations.markAllEpisodesUncompleted(),
       })
     );
-    if (!confirmed) return;
+    if (!confirmed || !this.canEdit()) return;
 
-    this.hasLocalCompletedEpisodeChanges = true;
     this.completedEpisodes.set([]);
     this.spinnerLoadingState.setState('show', true);
     try {
-      const ownerShareCode = this.ownerShareCode();
-      await this.queueCompletedEpisodesMutation(() =>
-        firstValueFrom(
-          ownerShareCode
-            ? this.api.updateTrackingCompletedEpisodesByExternalId(
-                this.externalProvider(),
-                this.providerItemId(),
-                { completedEpisodes: [] },
-                ownerShareCode,
-                { suppressErrorAlert: true }
-              )
-            : this.api.updateTrackingCompletedEpisodesByExternalId(
-                this.externalProvider(),
-                this.providerItemId(),
-                {
-                  completedEpisodes: [],
-                },
-                undefined,
-                { suppressErrorAlert: true }
-              )
-        )
-      );
+      await this.saveCompletedEpisodes();
       this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.AllEpisodesMarkedUncompleted'));
     } catch {
       return;

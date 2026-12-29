@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getDatabase } from '../database/database';
-import { findOwnedCollectionItemShareTarget } from './collection-item-share-target-util';
+import { getUserShareCode } from '../database/repositories/user-repository';
+import { findOwnedCollectionItemShareTarget, resolveCollectionOwner } from './collection-item-share-target-util';
 
 const insertUser = (usernameHash: string): void => {
   getDatabase()
@@ -51,6 +52,17 @@ const insertIdentity = (
     .run(ownerHash, canonicalItemId, externalProvider, externalItemId);
 };
 
+it('defaults to the caller only for an omitted owner code', () => {
+  const database = getDatabase();
+  insertUser('owner');
+  const code = getUserShareCode('owner');
+  expect(resolveCollectionOwner(database, 'viewer', undefined)).toBe('viewer');
+  expect(resolveCollectionOwner(database, 'viewer', code)).toBe('owner');
+  expect(resolveCollectionOwner(database, 'viewer', 'missing')).toBe(404);
+  for (const invalid of ['', ' ', null, [code, code]])
+    expect(resolveCollectionOwner(database, 'viewer', invalid)).toBe(400);
+});
+
 describe('findOwnedCollectionItemShareTarget', () => {
   it('finds an item through its canonical identity mapping', () => {
     insertUser('owner');
@@ -64,7 +76,15 @@ describe('findOwnedCollectionItemShareTarget', () => {
     );
   });
 
-  it('falls back to the exact external identity when the canonical mapping does not resolve an item', () => {
+  it('shares the exact item even if an old alias points at a different item', () => {
+    insertUser('owner');
+    insertItem('owner', 'omdb', 'first', 'omdb:first');
+    insertItem('owner', 'omdb', 'second', 'omdb:second');
+    insertIdentity('owner', 'omdb:first', 'omdb', 'second');
+    expect(findOwnedCollectionItemShareTarget('owner', 'omdb', 'second', undefined)?.external_item_id).toBe('second');
+  });
+
+  it('finds the exact external identity when the canonical mapping does not resolve an item', () => {
     insertUser('owner');
     insertItem('owner', 'omdb', 'legacy-id', 'omdb:legacy-row');
     insertIdentity('owner', 'omdb:missing-row', 'omdb', 'legacy-id');

@@ -88,7 +88,7 @@
               [label]="translations.seasonWatched()"
               [value]="isSeasonFullyCompleted(season.season, season.episodes)"
               [indeterminate]="isSeasonPartiallyCompleted(season.season, season.episodes)"
-              [disabled]="!canUpdate()"
+              [disabled]="!canEdit()"
               (valueChange)="onToggleSeason(season.season, season.episodes)"
             />
             <ul class="episodes-list">
@@ -107,7 +107,7 @@
                         : '')
                     "
                     [value]="isEpisodeCompleted(season.season, episodeIndex + 1)"
-                    [disabled]="!canUpdate()"
+                    [disabled]="!canEdit()"
                     (valueChange)="onToggleEpisode(season.season, episodeIndex + 1)"
                   />
                 </li>
@@ -127,6 +127,9 @@
           }
           @case ('saved') {
             {{ translations.saved() }}
+          }
+          @case ('conflict') {
+            <span class="save-error">{{ translations.conflict() }}</span>
           }
           @case ('error') {
             <span class="save-error">{{ translations.saveError() }}</span>

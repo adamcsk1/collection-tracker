@@ -22,6 +22,7 @@
           : actionTranslations.finish() + ' - ' + translations().markAsFinished()
       "
       [attr.aria-pressed]="finished()"
+      [disabled]="finished() && !inTracking()"
       (click)="finished() ? markAsUnfinished.emit() : markAsFinished.emit()"
     >
       <i class="material-icons" aria-hidden="true">{{ finished() ? 'check_circle' : 'radio_button_unchecked' }}</i>

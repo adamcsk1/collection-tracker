@@ -2,7 +2,7 @@ import { buildCollectionItem } from '../fixtures/collection-item';
 import { buildBooksItem } from '../fixtures/openlibrary';
 import { createCollectionPage } from '../page-objects/collection.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
-import { expect, test } from '../support/test';
+import { expect, test, waitForApiResponse } from '../support/test';
 import { fillAutocomplete } from '../support/input-util';
 
 let collectionPage: ReturnType<typeof createCollectionPage>;
@@ -408,6 +408,40 @@ test.describe('Item dialog — edit flow', () => {
   });
 });
 
+test('preserves literal genres and tags through favorite changes and a title edit', async ({
+  autoLogin,
+  api,
+  page,
+}) => {
+  await autoLogin();
+  const metadata = { genre: ['Drama, Film', 'Életrajz'], tags: ['#movie night', '#screen,blue'] };
+  const item = { ...buildCollectionItem('Literal metadata'), ...metadata };
+  await api.request('POST', '/api/v1/collection-items', item);
+  await collectionPage.visit();
+  await collectionPage.getListItemTitleButtons().first().click();
+
+  const waitForSave = () => waitForApiResponse(page, 'PUT', `/api/v1/collection-items/omdb/${item.externalItemId}`);
+  for (const favorite of [true, false]) {
+    const saved = waitForSave();
+    if (favorite) await collectionPage.getItemDialogMarkFavoriteButton().click();
+    else await collectionPage.getItemDialogRemoveFavoriteButton().click();
+    expect((await (await saved).json()).data.item).toMatchObject({ ...metadata, favorite });
+  }
+  await collectionPage.openItemActions();
+  await collectionPage.getItemDialogEditButton().click();
+  await collectionPage.getItemDialogTitleInput().fill('Renamed');
+  const saved = waitForSave();
+  await collectionPage.getItemDialogSaveButton().click();
+  expect((await saved).status()).toBe(200);
+
+  const search = await api.request('POST', '/api/v1/collection-items/search', {
+    genres: metadata.genre,
+    tags: metadata.tags,
+    tagMode: 'all',
+  });
+  expect((await search.json()).data).toMatchObject([{ ...metadata, title: 'Renamed', favorite: false }]);
+});
+
 test.describe('Item dialog — tag autocomplete', () => {
   const tags = ['#bluary', '#english-cover', '#season01', '#season02', '#season03', '#season04', '#season05'];
   test.beforeEach(async ({ autoLogin, api }) => {
@@ -446,6 +480,60 @@ test.describe('Item dialog — external links', () => {
   });
 });
 
+test('finds a tracker across 6,000 aliases and includes its hash when clearing completion', async ({
+  page,
+  autoLogin,
+  api,
+}) => {
+  await autoLogin();
+  const item = { ...buildCollectionItem('Many aliases', 'movie', 'catalog/1'), IMDbId: undefined };
+  const externalIds = Array.from({ length: 6000 }, (_, index) => ({ source: 'omdb', id: `alias-${index}` }));
+  const path = '/api/v1/collection-items';
+  await api.request('POST', path, { ...item, externalIds });
+  const tracker = await api.request('POST', path, { ...item, listType: 'tracking' });
+  await collectionPage.visit();
+  const lookup = (count: number) =>
+    page.waitForResponse(
+      (response) =>
+        response.url().endsWith(`${path}/matches`) && response.request().postDataJSON().identities.length === count
+    );
+  const batches = Promise.all([lookup(6000), lookup(1)]);
+  await collectionPage.getListItemByTitle(item.title).click();
+  for (const batch of await batches) expect(batch.status()).toBe(200);
+  const removal = page.waitForResponse(
+    (response) => response.request().method() === 'DELETE' && response.url().includes('/tracking/completed/from-source')
+  );
+  await collectionPage.getItemDialogMarkUnfinishedButton().click();
+  const result = await removal;
+  expect(new URL(result.url()).searchParams.get('hash')).toBe((await tracker.json()).data.item.hash);
+  expect(result.status()).toBe(204);
+});
+
+test('keeps a completed movie tracker replaced by an import while the dialog is open', async ({
+  page,
+  autoLoginWithNewUser,
+  api,
+}) => {
+  await autoLoginWithNewUser();
+  const item = buildCollectionItem('Restored movie', 'movie', 'tt7000003');
+  const items = '/api/v1/collection-items';
+  await api.request('POST', items, item);
+  const original = await api.request('POST', items, { ...item, listType: 'tracking' });
+  const backup = await api.request('GET', '/api/v1/users/me/export');
+  await collectionPage.visit();
+  await collectionPage.getListItemByTitle(item.title).click();
+  const undo = collectionPage.getItemDialogMarkUnfinishedButton();
+  await expect(undo).toBeEnabled();
+  await api.request('POST', '/api/v1/users/me/imports', (await backup.json()).data);
+  await undo.click();
+  await expect(page.getByTestId('toast-message')).toContainText('Check your Tracking list');
+  await expect(undo).toBeVisible();
+  const tracking = await api.request('GET', `${items}?listType=tracking`);
+  const { data } = await tracking.json();
+  expect(data).toMatchObject([{ externalItemId: item.externalItemId, watched: true }]);
+  expect(data[0].hash).not.toBe((await original.json()).data.item.hash);
+});
+
 test.describe('Item dialog — mark watched / unwatched', () => {
   test.beforeEach(async ({ autoLogin, api }) => {
     await autoLogin();
@@ -477,7 +565,8 @@ test.describe('Item dialog — mark watched / unwatched', () => {
     await watchedResponsePromise;
     await collectionPage.expectItemDialogActionsVisible();
     const responsePromise = page.waitForResponse(
-      (response) => response.request().method() === 'DELETE' && response.url().includes('/tracking/completed')
+      (response) =>
+        response.request().method() === 'DELETE' && response.url().includes('/tracking/completed/from-source')
     );
     await collectionPage.getItemDialogMarkUnfinishedButton().click();
     expect((await responsePromise).status()).toBe(204);

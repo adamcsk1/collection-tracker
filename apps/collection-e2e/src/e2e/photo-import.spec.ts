@@ -1,4 +1,3 @@
-import type { Page } from '@playwright/test';
 import sharp from 'sharp';
 import { buildOmdbItem } from '../fixtures/omdb';
 import { buildOpenLibraryItem } from '../fixtures/openlibrary';
@@ -9,7 +8,7 @@ import { createCollectionPage } from '../page-objects/collection.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
 import { createPhotoImportDialog } from '../page-objects/photo-import.po';
 import type { CollectionPageResponse } from '../support/api-model';
-import { expect, test } from '../support/test';
+import { expect, test, waitForApiResponse } from '../support/test';
 
 const movies = [
   { ...buildOmdbItem('Photo Alpha', 'tt9100001'), poster: '', externalIds: [{ source: 'imdb', id: 'tt9100001' }] },
@@ -29,10 +28,6 @@ const photo = (name: string) => ({ name, mimeType: 'image/jpeg', buffer: jpeg })
 const recognized = (...titles: string[]) => ({
   data: { titles: titles.map((title) => ({ title, year: null, contributor: null })) },
 });
-const waitForApiResponse = (page: Page, method: string, pathname: string) =>
-  page.waitForResponse(
-    (response) => response.request().method() === method && new URL(response.url()).pathname === pathname
-  );
 
 test.describe('Photo import', () => {
   test.beforeEach(async ({ page, autoLoginWithNewUser }) => {

@@ -3,6 +3,7 @@ import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadat
 import { TrackingCompletedEpisodesApiResponseModel } from '@shared/models/api-model';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
+import { toApiItem } from '../core/database/repositories/collection/collection-mapper';
 import {
   findCompletedEpisodesByExternalId,
   findLastCompletedEpisodeByExternalId,
@@ -40,7 +41,11 @@ export const register = (app: FastifyInstance): void => {
       target.item.external_provider,
       targetExternalItemId
     );
-    const result: TrackingCompletedEpisodesApiResponseModel = { completedEpisodes, lastCompletedEpisode };
+    const result: TrackingCompletedEpisodesApiResponseModel = {
+      completedEpisodes,
+      lastCompletedEpisode,
+      item: toApiItem(db, target.item, request.usernameHash),
+    };
     response.send(result);
   });
 

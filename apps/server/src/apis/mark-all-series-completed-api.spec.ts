@@ -7,6 +7,7 @@ import { insertLibraryShare } from '../../test/mocks/share-mock';
 import { replaceCollectionItemSelections, upsertShare } from '../core/database/repositories/share-repository';
 import type { CollectionItemRow } from '../core/database/repositories/collection/collection-model';
 import { metadataServiceResponse } from '../../test/mocks/metadata-service-response-mock';
+import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
 
 const insertUser = (usernameHash = 'user') => {
   getDatabase().prepare('INSERT INTO users (username_hash, user_token_hash) VALUES (?, ?)').run(usernameHash, 'token');
@@ -120,6 +121,132 @@ describe('mark-all-series-completed-api', () => {
     ).toEqual({ content_type: 'series', completed_at: expect.any(String) });
   });
 
+  it('completes the saved custom season when the initial provider response is shorter', async () => {
+    insertUser();
+    insertItem('tt100001');
+    const db = getDatabase();
+    vi.stubGlobal('fetch', async () => {
+      replaceTrackingSeasonsByExternalId(db, 'user', 'omdb', 'tt100001', [{ season: 1, episodes: 3 }]);
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    const { register } = await import('./mark-all-series-completed-api');
+    register(app);
+    await handlerPromise();
+    expect(response.send).toHaveBeenCalledWith({ trackedCount: 1, progressChangedCount: 1 });
+    expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual([3]);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes ORDER BY episode').pluck().all()).toEqual([
+      1, 2, 3,
+    ]);
+  });
+
+  it('skips cleared trackers and inconsistent legacy progress without losing watched episodes', async () => {
+    insertUser();
+    const db = getDatabase();
+    const legacy = insertItem('tt100000', [], 'tracking');
+    db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 1)').run(legacy);
+    db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 3)').run(legacy);
+    insertItem('tt100001');
+    insertItem('tt100002');
+    vi.stubGlobal('fetch', async () => {
+      db.prepare(
+        "INSERT INTO series_tracking_seasons (item_id, season, episodes) SELECT id, 1, 3 FROM collection_items WHERE list_type='tracking' AND id != ?"
+      ).run(legacy);
+      db.prepare('DELETE FROM series_tracking_seasons WHERE item_id != ?').run(legacy);
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    (await import('./mark-all-series-completed-api')).register(app);
+    await handlerPromise();
+    expect(response.send).toHaveBeenCalledWith({ trackedCount: 2, progressChangedCount: 0 });
+    expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual([1]);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([3]);
+    expect(
+      db.prepare('SELECT completed_at FROM collection_item_tracker_state WHERE completed_at IS NOT NULL').all()
+    ).toEqual([]);
+  });
+
+  it('skips new and later targets whose watched episodes changed and were cleared during a fetch', async () => {
+    insertUser();
+    insertItem('tt100001');
+    insertItem('tt100002');
+    const db = getDatabase();
+    vi.stubGlobal('fetch', async () => {
+      db.exec(`
+        INSERT OR IGNORE INTO series_tracking_seasons (item_id, season, episodes)
+        SELECT id, 1, 2 FROM collection_items WHERE list_type = 'tracking';
+        INSERT INTO series_completed_episodes (item_id, season, episode)
+        SELECT id, 1, 1 FROM collection_items WHERE list_type = 'tracking';
+        DELETE FROM series_completed_episodes;
+      `);
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    (await import('./mark-all-series-completed-api')).register(app);
+    await handlerPromise();
+    expect(response.send).toHaveBeenCalledWith({ trackedCount: 2, progressChangedCount: 0 });
+    expect(db.prepare('SELECT * FROM series_completed_episodes').all()).toEqual([]);
+    expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().all()).toEqual([null, null]);
+  });
+
+  it('preserves the revision when another request completed the series during metadata loading', async () => {
+    insertUser();
+    insertItem('tt100001');
+    const db = getDatabase();
+    const revision = db.prepare("SELECT tracking_revision FROM collection_items WHERE list_type = 'tracking'").pluck();
+    let savedRevision: unknown;
+    vi.stubGlobal('fetch', async () => {
+      const itemId = db.prepare("SELECT id FROM collection_items WHERE list_type = 'tracking'").pluck().get();
+      db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 1)').run(itemId);
+      db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 1)').run(itemId);
+      db.prepare("UPDATE collection_item_tracker_state SET completed_at = '2026-01-02' WHERE item_id = ?").run(itemId);
+      savedRevision = revision.get();
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    const { register } = await import('./mark-all-series-completed-api');
+    register(app);
+    await handlerPromise();
+    expect(response.send).toHaveBeenCalledWith({ trackedCount: 1, progressChangedCount: 0 });
+    expect(revision.get()).toBe(savedRevision);
+    expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBe('2026-01-02');
+  });
+
+  it('does not initialize or complete replacement or newly added series during a bulk fetch', async () => {
+    insertUser();
+    insertItem('tt100001');
+    insertItem('tt100002');
+    const db = getDatabase();
+    const fetch = vi.fn(async () => {
+      db.prepare("DELETE FROM collection_items WHERE list_type='tracking'").run();
+      insertItem('tt100001', [], 'tracking');
+      for (const externalItemId of ['tt100002', 'tt100003']) {
+        const itemId = insertItem(externalItemId, [], 'tracking');
+        db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 2, 8)').run(itemId);
+      }
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    const { register } = await import('./mark-all-series-completed-api');
+    register(app);
+    await handlerPromise();
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(response.send).toHaveBeenCalledWith({ trackedCount: 2, progressChangedCount: 0 });
+    expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual([8, 8]);
+    expect(db.prepare('SELECT * FROM series_completed_episodes').all()).toEqual([]);
+    expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().all()).toEqual([
+      null,
+      null,
+      null,
+    ]);
+  });
+
   it('marks existing tracking episodes watched without fetching metadata again', async () => {
     process.env.OMDB_API_KEY = 'key';
     const fetch = vi.fn();
@@ -176,6 +303,8 @@ describe('mark-all-series-completed-api', () => {
     getDatabase()
       .prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, ?, ?), (?, ?, ?)')
       .run(trackerItemId, 1, 1, trackerItemId, 1, 2);
+    const revision = getDatabase().prepare('SELECT tracking_revision FROM collection_items WHERE id = ?').pluck();
+    const before = Number(revision.get(trackerItemId));
 
     const response = mockResponse();
     const request: any = { usernameHash: 'user' };
@@ -186,6 +315,7 @@ describe('mark-all-series-completed-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({ trackedCount: 0, progressChangedCount: 1 });
+    expect(revision.get(trackerItemId)).toBe(before + 1);
     expect(fetch).not.toHaveBeenCalled();
     expect(
       getDatabase()
@@ -194,6 +324,9 @@ describe('mark-all-series-completed-api', () => {
     ).toEqual({
       completed_at: expect.any(String),
     });
+    await handlerPromise();
+    expect(response.send).toHaveBeenLastCalledWith({ trackedCount: 0, progressChangedCount: 0 });
+    expect(revision.get(trackerItemId)).toBe(before + 1);
   });
 
   it('marks tracker-only series watched when My Library is selected', async () => {
@@ -319,18 +452,21 @@ describe('mark-all-series-completed-api', () => {
     ]);
   });
 
-  it('returns 404 when the shared library owner is missing', async () => {
+  it.each([
+    ['missing-owner-code', 404],
+    [['other', 'other'], 400],
+  ] as const)('rejects invalid library owner %j', async (ownerShareCode, status) => {
     insertUser('user');
 
     const response = mockResponse();
-    const request: any = { usernameHash: 'user', query: { ownerShareCode: 'missing-owner-code' } };
+    const request = { usernameHash: 'user', query: { ownerShareCode } };
     const { app, handlerPromise } = buildApp(request, response);
 
     const { register } = await import('./mark-all-series-completed-api');
     register(app);
 
     await handlerPromise();
-    expect(response.code).toHaveBeenCalledWith(404);
+    expect(response.code).toHaveBeenCalledWith(status);
     expect(response.send).toHaveBeenCalledWith();
   });
 

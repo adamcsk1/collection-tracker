@@ -49,19 +49,19 @@ export const findCollectionItemSuggestions = (
        WHERE ${scope.where.join(' AND ')}
        AND (
           title_lower LIKE ? ESCAPE '\\'
-           OR LOWER(external_item_id) LIKE ? ESCAPE '\\'
-           OR LOWER(contributors) LIKE ? ESCAPE '\\'
-           OR LOWER(description) LIKE ? ESCAPE '\\'
+           OR unicode_lower(external_item_id) LIKE ? ESCAPE '\\'
+           OR unicode_lower(contributors) LIKE ? ESCAPE '\\'
+           OR unicode_lower(description) LIKE ? ESCAPE '\\'
            OR EXISTS (
              SELECT 1 FROM external_item_identities suggestion_identities
              WHERE suggestion_identities.username_hash = collection_items.username_hash
                AND suggestion_identities.canonical_item_id = collection_items.canonical_item_id
-               AND LOWER(suggestion_identities.external_item_id) LIKE ? ESCAPE '\\'
+               AND unicode_lower(suggestion_identities.external_item_id) LIKE ? ESCAPE '\\'
            )
            OR EXISTS (
              SELECT 1 FROM collection_item_external_ratings suggestion_ratings
              WHERE suggestion_ratings.item_id = collection_items.id
-               AND LOWER(suggestion_ratings.value) LIKE ? ESCAPE '\\'
+               AND unicode_lower(suggestion_ratings.value) LIKE ? ESCAPE '\\'
            )
          )
        ORDER BY created_at DESC, id DESC
@@ -98,7 +98,7 @@ export const findTagSuggestions = (
        FROM collection_item_tags
        INNER JOIN collection_items ON collection_items.id = collection_item_tags.item_id
        WHERE ${scope.where.join(' AND ')}
-       AND LOWER(tag) LIKE ? ESCAPE '\\'
+       AND unicode_lower(tag) LIKE ? ESCAPE '\\'
         GROUP BY tag
        ORDER BY count DESC, tag
        LIMIT ?`
@@ -126,7 +126,7 @@ export const findGenreSuggestions = (
        FROM collection_item_genres
        INNER JOIN collection_items ON collection_items.id = collection_item_genres.item_id
        WHERE ${scope.where.join(' AND ')}
-       AND LOWER(genre) LIKE ? ESCAPE '\\'
+       AND unicode_lower(genre) LIKE ? ESCAPE '\\'
        GROUP BY genre
        ORDER BY count DESC, genre
        LIMIT ?`

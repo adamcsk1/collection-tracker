@@ -1,5 +1,6 @@
 import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
+import { trackerHash } from '../../test/mocks/tracker-hash-mock';
 import { getDatabase } from '../core/database/database';
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { insertShare } from '../../test/mocks/share-mock';
@@ -49,7 +50,7 @@ describe('change-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { seasons: [{ season: 2, episodes: 8 }] },
+      body: { hash: trackerHash(), seasons: [{ season: 2, episodes: 8 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -64,6 +65,85 @@ describe('change-tracking-seasons-api', () => {
         item: expect.objectContaining({ IMDbId: 'tt-series' }),
       })
     );
+  });
+
+  it.each([
+    { season: 1, episodes: true },
+    { season: [1], episodes: 1 },
+    { season: '1', episodes: 1 },
+  ])('rejects coercible metadata %j without pruning progress', async (season) => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 3)').run(itemId);
+    db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 3)').run(itemId);
+    const hash = trackerHash();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+        body: { hash, seasons: [season] },
+      },
+      response
+    );
+    (await import('./change-tracking-seasons-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(trackerHash()).toBe(hash);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([3]);
+  });
+
+  it('allows repairing a short legacy season but not silently pruning its hidden progress', async () => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 1)').run(itemId);
+    db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 3)').run(itemId);
+    const hash = trackerHash();
+    const save = async (episodes: number) => {
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp(
+        {
+          usernameHash: 'user',
+          params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+          body: { hash, seasons: [{ season: 1, episodes, titles: ['Edited'] }] },
+        },
+        response
+      );
+      (await import('./change-tracking-seasons-api')).register(app);
+      await handlerPromise();
+      return response;
+    };
+    expect((await save(1)).code).toHaveBeenCalledWith(409);
+    expect(trackerHash()).toBe(hash);
+    await save(3);
+    expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual([3]);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([3]);
+  });
+
+  it('rejects a stale title edit without pruning a newly watched season', async () => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    const addSeason = db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, ?, 1)');
+    addSeason.run(itemId, 1);
+    const hash = trackerHash();
+    addSeason.run(itemId, 2);
+    db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 2, 1)').run(itemId);
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+        body: { hash, seasons: [{ season: 1, episodes: 1, titles: ['Edited'] }] },
+      },
+      response
+    );
+    (await import('./change-tracking-seasons-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(409);
+    expect(db.prepare('SELECT season FROM series_tracking_seasons ORDER BY season').pluck().all()).toEqual([1, 2]);
+    expect(db.prepare('SELECT season, episode FROM series_completed_episodes').all()).toEqual([
+      { season: 2, episode: 1 },
+    ]);
   });
 
   it('updates only shared owner metadata with exact update permission', async () => {
@@ -87,7 +167,7 @@ describe('change-tracking-seasons-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
       query: { ownerShareCode: getUserShareCode('owner') },
-      body: { seasons: [{ season: 2, episodes: 8 }] },
+      body: { hash: trackerHash('tt-series', 'owner'), seasons: [{ season: 2, episodes: 8 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -146,7 +226,7 @@ describe('change-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { seasons: [{ season: 1, episodes: 0 }] },
+      body: { hash: trackerHash(), seasons: [{ season: 1, episodes: 0 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -163,7 +243,7 @@ describe('change-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { seasons: [{ season: 1, episodes: 101 }] },
+      body: { hash: trackerHash(), seasons: [{ season: 1, episodes: 101 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -180,7 +260,7 @@ describe('change-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { seasons: [{ season: 1, episodes: 2, titles: ['Pilot', 'Episode 2'] }] },
+      body: { hash: trackerHash(), seasons: [{ season: 1, episodes: 2, titles: ['Pilot', 'Episode 2'] }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -197,6 +277,33 @@ describe('change-tracking-seasons-api', () => {
     );
   });
 
+  it.each([
+    { reason: 'an oversized ASCII title', titles: ['a'.repeat(1025)] },
+    { reason: 'an oversized supplementary Unicode title', titles: ['📺'.repeat(1025)] },
+    { reason: 'a non-array title list', titles: 'Pilot' },
+    { reason: 'a null placeholder', titles: [null, 'Finale'] },
+  ])('rejects $reason without pruning progress', async ({ titles }) => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 3)').run(itemId);
+    db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 3)').run(itemId);
+    const hash = trackerHash();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+        body: { hash, seasons: [{ season: 1, episodes: 2, titles }] },
+      },
+      response
+    );
+    (await import('./change-tracking-seasons-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(trackerHash()).toBe(hash);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([3]);
+  });
+
   it('clears watched timestamp when new season metadata is no longer fully watched', async () => {
     const itemId = insertTrackingItem();
     getDatabase()
@@ -208,7 +315,7 @@ describe('change-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { seasons: [{ season: 1, episodes: 2 }] },
+      body: { hash: trackerHash(), seasons: [{ season: 1, episodes: 2 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -235,7 +342,7 @@ describe('change-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { seasons: [{ season: 1, episodes: 1 }] },
+      body: { hash: trackerHash(), seasons: [{ season: 1, episodes: 1 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);

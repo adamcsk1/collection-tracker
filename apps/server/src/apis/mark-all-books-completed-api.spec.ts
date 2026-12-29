@@ -44,6 +44,21 @@ const insertBookItem = (bookId: string, tags: string[] = ['#book'], listType = '
 };
 
 describe('mark-all-books-completed-api', () => {
+  it('rejects repeated owner codes instead of completing the caller’s books', async () => {
+    insertUser();
+    insertBookItem('OL1W');
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', query: { ownerShareCode: ['other', 'other'] } },
+      response
+    );
+    const { register } = await import('./mark-all-books-completed-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(getDatabase().prepare('SELECT list_type FROM collection_items').pluck().all()).toEqual(['books']);
+  });
+
   afterEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
@@ -127,7 +142,7 @@ describe('mark-all-books-completed-api', () => {
     expect(rows).toEqual([]);
   });
 
-  it('completes only explicitly selected shared books', async () => {
+  it('completes only selected shared books before yielding after authorization', async () => {
     insertUser('user');
     insertUser('owner');
     const selectedItemId = insertBookItem('9780132350884', [], 'books', 'owner');
@@ -150,15 +165,12 @@ describe('mark-all-books-completed-api', () => {
     const { register } = await import('./mark-all-books-completed-api');
     register(app);
 
-    await handlerPromise();
-
+    const pending = handlerPromise();
+    const rows = getDatabase()
+      .prepare("SELECT external_item_id FROM collection_items WHERE username_hash = 'user' AND list_type = 'tracking'")
+      .all();
+    await pending;
     expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
-    expect(
-      getDatabase()
-        .prepare(
-          "SELECT external_item_id FROM collection_items WHERE username_hash = 'user' AND list_type = 'tracking'"
-        )
-        .all()
-    ).toEqual([{ external_item_id: '9780132350884' }]);
+    expect(rows).toEqual([{ external_item_id: '9780132350884' }]);
   });
 });

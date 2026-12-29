@@ -1,8 +1,8 @@
 import { MAX_SERIES_EPISODES, MAX_SERIES_SEASONS } from '@shared/constants/tracking-const';
-import { TrackingSeasonMetadataModel } from '@shared/models/api-model';
 import { CollectionItemContentTypeModel } from '@shared/models/collection-item-model';
 import { ExternalMetadataProviderNameModel } from '@shared/models/external-metadata-provider-model';
 import { ExternalMetadataItemModel } from '@shared/models/external-metadata-model';
+import { isEpisodeTitle } from '@shared/utils/episode-title-util';
 import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import { resolveImdbId } from '@shared/utils/imdb-id-util';
 import { normalizeIsbn13 } from '@shared/utils/isbn-util';
@@ -11,7 +11,6 @@ import { ExternalMetadataProviderReplacementConfig } from '../models/external-me
 import { ExternalMetadataProvider, ExternalMetadataSeasonProvider } from '../models/external-metadata-runtime-model';
 import {
   NORMALIZED_PROVIDER_MAX_ACTORS_LENGTH,
-  NORMALIZED_PROVIDER_MAX_EPISODE_TITLE_LENGTH,
   NORMALIZED_PROVIDER_MAX_EXTERNAL_IDS,
   NORMALIZED_PROVIDER_MAX_GENRE_LENGTH,
   NORMALIZED_PROVIDER_MAX_GENRES,
@@ -252,15 +251,20 @@ export const createNormalizedHttpExternalMetadataProvider = (
       const data = await fetchData(`items/by-imdb/${encodeURIComponent(requestId)}`, undefined, true);
       return data === null ? null : toItem(data);
     },
-    getSeriesSeasons: async (providerItemId: string): Promise<TrackingSeasonMetadataModel[]> => {
+    getSeriesSeasons: async (providerItemId) => {
       const requestId = toRequestId(name, providerItemId);
       if (!requestId) throw new Error(`${name} replacement request path is invalid`);
       const data = await fetchData(`items/${encodeURIComponent(requestId)}/seasons`);
-      if (!isObject(data) || !Array.isArray(data.seasons) || data.seasons.length > MAX_SERIES_SEASONS) {
+      if (
+        !isObject(data) ||
+        !Array.isArray(data.seasons) ||
+        data.seasons.length > MAX_SERIES_SEASONS ||
+        (data.partial !== undefined && typeof data.partial !== 'boolean')
+      ) {
         throw new Error(`${name} replacement returned invalid season metadata`);
       }
       const seenSeasons = new Set<number>();
-      return data.seasons.map((value) => {
+      const seasons = data.seasons.map((value) => {
         if (!isObject(value) || !Number.isInteger(value.season) || !Number.isInteger(value.episodes)) {
           throw new Error(`${name} replacement returned invalid season metadata`);
         }
@@ -271,21 +275,16 @@ export const createNormalizedHttpExternalMetadataProvider = (
         }
         if (seenSeasons.has(season)) throw new Error(`${name} replacement returned duplicate season metadata`);
         seenSeasons.add(season);
-        if (value.titles !== undefined && (!Array.isArray(value.titles) || value.titles.length > episodes)) {
+        const titles = value.titles;
+        if (
+          titles !== undefined &&
+          (!Array.isArray(titles) || titles.length > episodes || !titles.every(isEpisodeTitle))
+        ) {
           throw new Error(`${name} replacement returned invalid episode titles`);
         }
-        return {
-          season,
-          episodes,
-          ...(value.titles === undefined
-            ? {}
-            : {
-                titles: value.titles.map((title) =>
-                  getString(title, 'season title', NORMALIZED_PROVIDER_MAX_EPISODE_TITLE_LENGTH)
-                ),
-              }),
-        };
+        return { season, episodes, ...(titles === undefined ? {} : { titles }) };
       });
+      return data.partial ? { seasons, partial: true } : { seasons };
     },
   };
   return omdbProvider;

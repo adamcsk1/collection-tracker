@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { DialogShell } from '@components/dialog-shell/dialog-shell';
@@ -35,9 +36,15 @@ describe('SeriesSeasonMetadataDialog', () => {
       getExternalMetadataProviders: vi.fn(() =>
         of({ providers: [{ name: 'omdb', supportsSeasonMetadata: true, supportsDirectImdbId: true }] })
       ),
-      updateTrackingSeasonsByExternalId: vi.fn(() => of({ seasons: [{ season: 1, episodes: 2 }] })),
+      updateTrackingSeasonsByExternalId: vi.fn(() =>
+        of({ seasons: [{ season: 1, episodes: 2 }], item: { hash: 'saved' } })
+      ),
       refreshTrackingSeasonsByExternalId: vi.fn(() =>
-        of({ seasons: [{ season: 1, episodes: 3, titles: ['Pilot'] }], item: { hash: 'refreshed-hash' } })
+        of({
+          seasons: [{ season: 1, episodes: 3, titles: ['Pilot'] }],
+          item: { hash: 'refreshed-hash' },
+          completedEpisodes: [{ season: 1, episode: 2 }],
+        })
       ),
       deleteTrackingSeasonsByExternalId: vi.fn(() => of({ seasons: [], item: { hash: 'metadata-deleted-hash' } })),
     };
@@ -60,6 +67,7 @@ describe('SeriesSeasonMetadataDialog', () => {
     component = fixture.componentInstance;
     toastState = TestBed.inject(toastStateToken);
     fixture.componentRef.setInput('imdbId', 'tt-series');
+    fixture.componentRef.setInput('initialHash', 'read-hash');
     fixture.componentRef.setInput('initialSeasons', [{ season: 1, episodes: 2, titles: [] }]);
     fixture.detectChanges();
   });
@@ -212,7 +220,7 @@ describe('SeriesSeasonMetadataDialog', () => {
 
   it('saves sorted metadata with titles and closes', async () => {
     api.updateTrackingSeasonsByExternalId.mockReturnValue(
-      of({ seasons: [{ season: 1, episodes: 2, titles: ['Pilot'] }] })
+      of({ seasons: [{ season: 1, episodes: 2, titles: ['Pilot'] }], item: { hash: 'saved' } })
     );
     const saved = vi.fn();
     fixture.componentRef.setInput('saved', saved);
@@ -225,13 +233,19 @@ describe('SeriesSeasonMetadataDialog', () => {
 
     await component['onSave']();
 
-    expect(api.updateTrackingSeasonsByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', {
-      seasons: [
-        { season: 1, episodes: 3, titles: ['Pilot'] },
-        { season: 2, episodes: 4, titles: [] },
-      ],
-    });
-    expect(saved).toHaveBeenCalledWith([{ season: 1, episodes: 2, titles: ['Pilot'] }], undefined);
+    expect(api.updateTrackingSeasonsByExternalId).toHaveBeenCalledWith(
+      'omdb',
+      'tt-series',
+      {
+        hash: 'read-hash',
+        seasons: [
+          { season: 1, episodes: 3, titles: ['Pilot'] },
+          { season: 2, episodes: 4, titles: [] },
+        ],
+      },
+      undefined
+    );
+    expect(saved).toHaveBeenCalledWith([{ season: 1, episodes: 2, titles: ['Pilot'] }], { hash: 'saved' });
     expect(toastState.state.message()).toBe('Toast.SeriesMetadataSaved');
     expect(portal.close).toHaveBeenCalledExactlyOnceWith(fixture.nativeElement);
   });
@@ -245,7 +259,7 @@ describe('SeriesSeasonMetadataDialog', () => {
     expect(api.updateTrackingSeasonsByExternalId).toHaveBeenCalledWith(
       'omdb',
       'tt-series',
-      { seasons: [{ season: 1, episodes: 2, titles: [] }] },
+      { hash: 'read-hash', seasons: [{ season: 1, episodes: 2, titles: [] }] },
       'owner-code'
     );
     expect(component['actions']().map((action) => action.id)).toEqual([
@@ -279,6 +293,30 @@ describe('SeriesSeasonMetadataDialog', () => {
     expect(component['getEpisodeTitle'](0, 2)).toBe('');
   });
 
+  it.each(['a', '📺'])(
+    'blocks oversized titles and saves episode two without a title for episode one (%s)',
+    async (character) => {
+      const title = character.repeat(1024);
+      component['setEpisodeTitle'](0, 1, `${title}x`);
+      await fixture.whenStable();
+      expect(component['valid']()).toBe(false);
+      expect(fixture.nativeElement.querySelector('[data-test-id="series-metadata-validation"]').textContent).toContain(
+        'Validation.SeriesMetadataEpisodeTitle'
+      );
+      await component['onSave']();
+      expect(api.updateTrackingSeasonsByExternalId).not.toHaveBeenCalled();
+
+      component['setEpisodeTitle'](0, 1, title);
+      await component['onSave']();
+      expect(api.updateTrackingSeasonsByExternalId).toHaveBeenCalledWith(
+        'omdb',
+        'tt-series',
+        { hash: 'read-hash', seasons: [{ season: 1, episodes: 2, titles: ['', title] }] },
+        undefined
+      );
+    }
+  );
+
   it('calls custom closed callback without closing portal when the shell finishes closing', () => {
     const customClosed = vi.fn();
     fixture.componentRef.setInput('closed', customClosed);
@@ -303,7 +341,9 @@ describe('SeriesSeasonMetadataDialog', () => {
     expect(api.refreshTrackingSeasonsByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', undefined);
     expect(component['seasons']()).toEqual([{ season: 1, episodes: 3 }]);
     expect(component['getEpisodeTitle'](0, 0)).toBe('Pilot');
-    expect(saved).toHaveBeenCalledWith([{ season: 1, episodes: 3, titles: ['Pilot'] }], { hash: 'refreshed-hash' });
+    expect(saved).toHaveBeenCalledWith([{ season: 1, episodes: 3, titles: ['Pilot'] }], { hash: 'refreshed-hash' }, [
+      { season: 1, episode: 2 },
+    ]);
     expect(toastState.state.message()).toBe('Toast.SeriesMetadataRefreshed');
   });
 
@@ -334,7 +374,7 @@ describe('SeriesSeasonMetadataDialog', () => {
       confirmationText: 'Dialog.Scope.SeriesMetadata',
       actionLabel: 'RemoveSeriesMetadata',
     });
-    expect(api.deleteTrackingSeasonsByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', undefined);
+    expect(api.deleteTrackingSeasonsByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', 'read-hash', undefined);
     expect(component['formModel']().seasons).toEqual([]);
     expect(saved).toHaveBeenCalledWith([], { hash: 'metadata-deleted-hash' });
     expect(toastState.state.message()).toBe('Toast.SeriesMetadataDeleted');
@@ -345,7 +385,7 @@ describe('SeriesSeasonMetadataDialog', () => {
 
     await component['onRemoveSeriesMetadata']();
 
-    expect(api.deleteTrackingSeasonsByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', 'owner-code');
+    expect(api.deleteTrackingSeasonsByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', 'read-hash', 'owner-code');
   });
 
   it('does not remove series metadata when confirmation is declined', async () => {
@@ -598,14 +638,14 @@ describe('SeriesSeasonMetadataDialog', () => {
       expect(component['getEpisodeTitle'](0, 0)).toBe('Keep draft');
       expect(component['hasChanges']()).toBe(true);
       expect(component['busy']()).toBe(false);
-      expect(component['updateFailed']()).toBe(true);
+      expect(component['updateFailed']()).toBe('error');
       expect(portal.close).not.toHaveBeenCalled();
       expect(TestBed.inject(spinnerLoadingStateToken).state.show()).toBe(false);
     }
   );
 
   it('blocks duplicate saves, further mutations, and closing while a save is pending', async () => {
-    const response = new Subject<{ seasons: { season: number; episodes: number }[] }>();
+    const response = new Subject<{ seasons: { season: number; episodes: number }[]; item: { hash: string } }>();
     api.updateTrackingSeasonsByExternalId.mockReturnValue(response);
     const saving = component['onSave']();
     await fixture.whenStable();
@@ -615,7 +655,7 @@ describe('SeriesSeasonMetadataDialog', () => {
     component['onAddSeason']();
     expect(component['seasons']()).toEqual([{ season: 1, episodes: 2 }]);
     expect(api.updateTrackingSeasonsByExternalId).toHaveBeenCalledOnce();
-    response.next({ seasons: [{ season: 1, episodes: 2 }] });
+    response.next({ seasons: [{ season: 1, episodes: 2 }], item: { hash: 'saved' } });
     response.complete();
     await saving;
     expect(component['busy']()).toBe(false);
@@ -625,18 +665,37 @@ describe('SeriesSeasonMetadataDialog', () => {
     component['setEpisodeTitle'](0, 0, 'Retained title');
     api.updateTrackingSeasonsByExternalId.mockReturnValueOnce(throwError(() => new Error('Unavailable')));
     await component['onSave']();
-    expect(component['updateFailed']()).toBe(true);
+    expect(component['updateFailed']()).toBe('error');
     expect(component['hasChanges']()).toBe(true);
     api.updateTrackingSeasonsByExternalId.mockReturnValueOnce(
-      of({ seasons: [{ season: 1, episodes: 2, titles: ['Retained title'] }] })
+      of({ seasons: [{ season: 1, episodes: 2, titles: ['Retained title'] }], item: { hash: 'saved' } })
     );
     await component['onSave']();
-    expect(api.updateTrackingSeasonsByExternalId).toHaveBeenLastCalledWith('omdb', 'tt-series', {
-      seasons: [{ season: 1, episodes: 2, titles: ['Retained title'] }],
-    });
-    expect(component['updateFailed']()).toBe(false);
+    expect(api.updateTrackingSeasonsByExternalId).toHaveBeenLastCalledWith(
+      'omdb',
+      'tt-series',
+      {
+        hash: 'read-hash',
+        seasons: [{ season: 1, episodes: 2, titles: ['Retained title'] }],
+      },
+      undefined
+    );
+    expect(component['updateFailed']()).toBeNull();
     expect(component['hasChanges']()).toBe(false);
     expect(portal.close).toHaveBeenCalledOnce();
+  });
+
+  it('keeps stale drafts visible and explains that fresh data is needed', async () => {
+    api.updateTrackingSeasonsByExternalId.mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 409 })));
+    component['setEpisodeTitle'](0, 0, 'Draft');
+    await component['onSave']();
+    await fixture.whenStable();
+    expect(fixture.nativeElement.querySelector('[data-test-id="series-metadata-update-error"]').textContent).toContain(
+      'Message.SeriesConflict'
+    );
+    expect(component['getEpisodeTitle'](0, 0)).toBe('Draft');
+    expect(component['hasChanges']()).toBe(true);
+    expect(portal.close).not.toHaveBeenCalled();
   });
 
   it('refresh and delete update the persisted baseline without closing', async () => {
@@ -650,5 +709,19 @@ describe('SeriesSeasonMetadataDialog', () => {
     expect(component['reducesMetadata']()).toBe(false);
     expect(component['actions']().map((action) => action.id)).not.toContain('series-metadata-remove-all');
     expect(portal.close).not.toHaveBeenCalled();
+    expect(api.deleteTrackingSeasonsByExternalId).toHaveBeenCalledWith(
+      'omdb',
+      'tt-series',
+      'refreshed-hash',
+      undefined
+    );
+    component['onAddSeason']();
+    await component['onSave']();
+    expect(api.updateTrackingSeasonsByExternalId).toHaveBeenCalledWith(
+      'omdb',
+      'tt-series',
+      expect.objectContaining({ hash: 'metadata-deleted-hash' }),
+      undefined
+    );
   });
 });

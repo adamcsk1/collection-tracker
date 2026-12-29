@@ -1,11 +1,10 @@
-import type { Page } from '@playwright/test';
 import { buildBooksItem, buildOpenLibraryItem, buildOpenLibrarySearchResult } from '../fixtures/openlibrary';
 import { createBooksPage } from '../page-objects/books.po';
 import { createCollectionPage } from '../page-objects/collection.po';
 import { createCommonPage } from '../page-objects/common.po';
 import { createSettingsPage } from '../page-objects/settings.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
-import { expect, test } from '../support/test';
+import { expect, test, waitForApiResponse } from '../support/test';
 
 let booksPage: ReturnType<typeof createBooksPage>;
 let collectionPage: ReturnType<typeof createCollectionPage>;
@@ -18,9 +17,6 @@ test.beforeEach(async ({ page }) => {
   commonPage = createCommonPage(page);
   settingsPage = createSettingsPage(page);
 });
-
-const waitForApiResponse = (page: Page, method: string, urlPart: string) =>
-  page.waitForResponse((response) => response.request().method() === method && response.url().includes(urlPart));
 
 test.describe('Books', () => {
   test.beforeEach(async ({ autoLogin }) => {
@@ -99,7 +95,11 @@ test.describe('Books', () => {
       await expect(booksPage.getItemDialog()).toContainText('Author One, Author Two');
       await expect(booksPage.getItemDialogIsbn()).toContainText(isbn);
 
-      const deleteBookResponsePromise = waitForApiResponse(page, 'DELETE', '/api/v1/collection-items/');
+      const deleteBookResponsePromise = waitForApiResponse(
+        page,
+        'DELETE',
+        `/api/v1/collection-items/openlibrary/${isbn}`
+      );
       await booksPage.openItemActions();
       await booksPage.getItemDialogDeleteButton().click();
       await createMessageDialog(page).confirm(title);

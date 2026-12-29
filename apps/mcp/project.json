@@ -1,0 +1,41 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "mcp",
+  "projectType": "application",
+  "sourceRoot": "apps/mcp/src",
+  "tags": ["type:app", "scope:node"],
+  "implicitDependencies": ["server"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "dependsOn": [],
+      "outputs": ["{workspaceRoot}/dist/apps/mcp"],
+      "options": { "command": "node apps/mcp/scripts/build-mcp.js" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build"],
+      "options": { "command": "vitest run --config apps/mcp/vitest.config.mts" }
+    },
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "command": "eslint --config eslint.config.cjs apps/mcp/**/*.ts" }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": { "command": "tsc --noEmit -p apps/mcp/tsconfig.app.json" }
+    },
+    "typecheck-spec": {
+      "executor": "nx:run-commands",
+      "options": { "command": "tsc --noEmit -p apps/mcp/tsconfig.spec.json" }
+    },
+    "format": {
+      "executor": "nx:run-commands",
+      "options": { "command": "prettier --write apps/mcp" }
+    },
+    "format-check": {
+      "executor": "nx:run-commands",
+      "options": { "command": "prettier --check apps/mcp" }
+    }
+  }
+}

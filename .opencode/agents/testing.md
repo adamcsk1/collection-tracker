@@ -18,6 +18,9 @@ Tests live next to the source file (`foo.ts` → `foo.spec.ts`). Always follow t
 - **Utilities** — plain `describe`/`it`, import directly, assert outputs
 - **Angular components** — `TestBed.configureTestingModule`, `provideStore(...)` for signal stores, `vi.useFakeTimers()` where timers are involved; use `TestBed.overrideComponent(MyComponent, { set: { template: '...', imports: [] } })` to isolate the template when needed
 - **Server APIs** — use shared helpers from `apps/server/test/mocks/` (`buildApp`, `mockResponse`); seed/assert state through the in-memory test SQLite database via `getDatabase()` when needed
+- **REST API and MCP** — Follow [MCP parity](../project-instructions.md#rest-api-and-mcp-parity) for every API change.
+  Keep `apps/server/test/mcp-contract.spec.ts` aligned with OpenAPI. Exercise each tool over real stdio, including
+  changed request fields, response schemas, credential handling, and errors. Run `npm run nx -- run mcp:test`.
 
 ### Rules
 

@@ -4,7 +4,7 @@ import { createTagManagementPage } from '../page-objects/tag-management.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
 import type { ApiEnvelope, TestUser } from '../support/share-helper-model';
 import { createShareHelpers, libraryMovieSeriesGrants } from '../support/share-helpers';
-import { expect, test, type ApiClient } from '../support/test';
+import { expect, test, waitForApiResponse, type ApiClient } from '../support/test';
 
 /**
  * Builds a movie collection item that also carries a custom tag.
@@ -152,6 +152,37 @@ test.describe('Tag Management — custom tag in collection', () => {
   });
 });
 
+test('preserves Tracking-only tag settings when opening and editing a library tag', async ({
+  api,
+  autoLogin,
+  page,
+}) => {
+  await autoLogin();
+  const tracking = buildTagManagement('#tracking', { color: '#123456', useForImageBadge: true, weight: 4 });
+  const library = buildTagManagement('#library', { weight: 2 });
+  const tags = '/api/v1/users/me/tags';
+  await api.request('POST', '/api/v1/collection-items', {
+    ...buildItemWithCustomTag('Tracked movie', tracking.tag, 'tt9910009'),
+    listType: 'tracking',
+  });
+  await api.request('POST', '/api/v1/collection-items', buildItemWithCustomTag('Library movie', library.tag));
+  await api.request('POST', tags, [tracking, library]);
+
+  await page.reload();
+  await tagManagementPage.visit();
+  await expect(tagManagementPage.getWeightInput(library.tag)).toHaveValue('2');
+  await expect(tagManagementPage.getWeightInput(tracking.tag)).toHaveCount(0);
+  const opened = await api.request('GET', tags);
+  expect((await opened.json()).data).toContainEqual(tracking);
+  const saved = waitForApiResponse(page, 'POST', tags);
+  await tagManagementPage.getTextColorCheckbox(library.tag).check();
+  expect((await saved).status()).toBe(200);
+  const persisted = await api.request('GET', tags);
+  expect((await persisted.json()).data).toEqual(
+    expect.arrayContaining([tracking, { ...library, useForTextColor: true }])
+  );
+});
+
 test.describe('Tag Management — reset', () => {
   const customTag = '#drama';
   const item = buildItemWithCustomTag('Reset Tag Management Movie', customTag);
@@ -166,8 +197,6 @@ test.describe('Tag Management — reset', () => {
     const saveResponsePromise = page.waitForResponse(
       (response) => response.url().includes('/api/v1/users/me/tags') && response.request().method() === 'POST'
     );
-    // Set the checkbox via UI — avoids a race condition where the component's init
-    // effect can clear API-seeded entries if it runs before preloadUserTagManagement resolves.
     await tagManagementPage.getImageBorderCheckbox(customTag).check();
     await saveResponsePromise;
     await expect(tagManagementPage.getImageBorderCheckbox(customTag)).toBeChecked();
@@ -187,6 +216,22 @@ test.describe('Tag Management — rename', () => {
   test.beforeEach(async ({ api, autoLogin }) => {
     await autoLogin();
     await api.request('POST', '/api/v1/users/me/tags', []);
+  });
+
+  test('renames one Unicode spelling while statistics group both spellings', async ({ api, page }) => {
+    await api.request('POST', '/api/v1/collection-items', buildItemWithCustomTag('First', '#Álom', 'tt9910051'));
+    await api.request('POST', '/api/v1/collection-items', buildItemWithCustomTag('Second', '#álom', 'tt9910052'));
+    expect(await getTagCounts(api)).toContainEqual({ tag: '#Álom', count: 2 });
+    await tagManagementPage.visit();
+    await expect(tagManagementPage.getRenameInput('#Álom')).toHaveValue('#Álom');
+    await tagManagementPage.getRenameInput('#álom').fill('#dream');
+    await tagManagementPage.getRenameButton('#álom').click();
+    const renamed = waitForApiResponse(page, 'POST', '/api/v1/users/me/tags/rename');
+    await createMessageDialog(page).confirm();
+    expect((await renamed).ok()).toBe(true);
+    await expect(tagManagementPage.getRenameInput('#dream')).toHaveValue('#dream');
+    await expect(tagManagementPage.getRenameInput('#Álom')).toHaveValue('#Álom');
+    expect(await getTagCounts(api)).toContainEqual({ tag: '#Álom', count: 1 });
   });
 
   test('renames a custom tag everywhere for the current user', async ({ api, page }) => {

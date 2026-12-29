@@ -11,7 +11,7 @@ import { createStatisticsPage } from '../page-objects/statistics.po';
 import { createTagManagementPage } from '../page-objects/tag-management.po';
 import { fillAutocomplete } from '../support/input-util';
 import { createShareHelpers, grant } from '../support/share-helpers';
-import { expect, test } from '../support/test';
+import { expect, seedSeriesTracking, test } from '../support/test';
 
 const settle = async (locator: Locator) => {
   await locator.evaluate((element) =>
@@ -495,10 +495,10 @@ test.describe('WCAG regressions', () => {
       '/api/v1/collection-items',
       buildCollectionItem('Accessible episodes', 'series', imdbId, 'tracking')
     );
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 2, titles: ['Completed pilot title', 'Next episode title'] }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/completed-episodes`, {
+    await seedSeriesTracking(api, imdbId, {
       completedEpisodes: [{ season: 1, episode: 1 }],
     });
     const collectionPage = createCollectionPage(page);

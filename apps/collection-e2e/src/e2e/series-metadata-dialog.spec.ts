@@ -2,7 +2,7 @@ import type { Page, Response } from '@playwright/test';
 import { buildCollectionItem } from '../fixtures/collection-item';
 import { createCollectionPage } from '../page-objects/collection.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
-import { expect, test } from '../support/test';
+import { expect, seedSeriesTracking, test } from '../support/test';
 
 let collectionPage: ReturnType<typeof createCollectionPage>;
 
@@ -89,8 +89,41 @@ test.describe('Series metadata dialog', () => {
     });
   }
 
+  test('rejects a stale title edit without pruning newer seasons or watched episodes', async ({ page, api }) => {
+    const first = { season: 1, episodes: 1 };
+    const baseline = await seedSeriesTracking(api, imdbId, { seasons: [first] });
+    await collectionPage.getListItemByTitle(seriesTitle).click();
+    await collectionPage.openItemActions();
+    await collectionPage.getItemDialogManageSeriesMetadataButton().click();
+    await collectionPage.expandSeriesMetadataSeason(0);
+    await collectionPage.getSeriesMetadataEpisodeTitleToggles().first().click();
+    await collectionPage.getSeriesMetadataEpisodeTitleInputs().first().fill('Unsaved title');
+
+    const seasons = [first, { season: 2, episodes: 1 }];
+    const completedEpisodes = [{ season: 2, episode: 1 }];
+    await seedSeriesTracking(api, imdbId, { seasons });
+    await seedSeriesTracking(api, imdbId, { completedEpisodes });
+    const path = `/api/v1/collection-items/omdb/${imdbId}/tracking`;
+    const saving = page.waitForResponse(
+      (response) => response.request().method() === 'PUT' && response.url().includes(`${path}/seasons`)
+    );
+    await collectionPage.getSeriesMetadataSaveButton().click();
+    const conflict = await saving;
+    expect(conflict.request().postDataJSON().hash).toBe((await baseline.json()).data.item.hash);
+    expect(conflict.status()).toBe(409);
+    await createMessageDialog(page).confirm();
+    await expect(collectionPage.getSeriesMetadataEpisodeTitleInputs().first()).toHaveValue('Unsaved title');
+    await expect(collectionPage.getSeriesMetadataDialog().getByTestId('series-metadata-update-error')).toContainText(
+      'changed elsewhere'
+    );
+    expect((await (await api.request('GET', `${path}/seasons`)).json()).data.seasons).toMatchObject(seasons);
+    expect((await (await api.request('GET', `${path}/completed-episodes`)).json()).data.completedEpisodes).toEqual(
+      completedEpisodes
+    );
+  });
+
   test('removes stored season metadata', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [
         { season: 1, episodes: 3 },
         { season: 2, episodes: 2 },
@@ -155,6 +188,29 @@ test.describe('Series metadata dialog', () => {
     await expect(collectionPage.getSeriesMetadataEpisodeTitleInputs().nth(1)).toHaveValue('Beta');
   });
 
+  test('validates and saves a Unicode episode title without naming earlier episodes', async ({ page }) => {
+    await collectionPage.getListItemByTitle(seriesTitle).click();
+    await collectionPage.openItemActions();
+    await collectionPage.getItemDialogManageSeriesMetadataButton().click();
+    await collectionPage.getSeriesMetadataAddButton().click();
+    await collectionPage.getSeriesMetadataEpisodeInputs().first().fill('2');
+    await collectionPage.getSeriesMetadataEpisodeTitleToggles().first().click();
+    const second = collectionPage.getSeriesMetadataEpisodeTitleInputs().nth(1);
+    const title = '📺'.repeat(1024);
+    await second.fill(`${title}x`);
+    await expect(second).toHaveAttribute('aria-invalid', 'true');
+    await expect(collectionPage.getSeriesMetadataSaveButton()).toBeDisabled();
+    await second.fill(title);
+    await expect(second).not.toHaveAttribute('aria-invalid', 'true');
+    const saving = page.waitForResponse(
+      (response) => response.request().method() === 'PUT' && response.url().includes('/tracking/seasons')
+    );
+    await collectionPage.getSeriesMetadataSaveButton().click();
+    const response = await saving;
+    expect(response.status()).toBe(200);
+    expect((await response.json()).data.seasons[0].titles).toEqual(['', title]);
+  });
+
   test('shows no-metadata message when no metadata is set', async () => {
     await collectionPage.getListItems().filter({ hasText: seriesTitle }).click();
     await collectionPage.expectItemDialogActionsVisible();
@@ -183,17 +239,41 @@ test.describe('Series metadata dialog', () => {
     await expect(collectionPage.getSeriesMetadataNoMetadataMessage()).toBeVisible();
   });
 
-  test('confirms a metadata reduction before pruning saved progress', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+  test('waits for a delayed season read and confirms a reduction before pruning saved progress', async ({
+    page,
+    api,
+  }) => {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/completed-episodes`, {
+    await seedSeriesTracking(api, imdbId, {
       completedEpisodes: [{ season: 1, episode: 3 }],
     });
-    await collectionPage.getListItems().filter({ hasText: seriesTitle }).click();
-    await collectionPage.openItemActions();
+    let releaseRead!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const seasonsPath = `**/api/v1/collection-items/omdb/${imdbId}/tracking/seasons*`;
+    await page.route(
+      seasonsPath,
+      async (route) => {
+        await pending;
+        await route.continue();
+      },
+      { times: 1 }
+    );
+    try {
+      const read = page.waitForRequest(seasonsPath);
+      await collectionPage.getListItems().filter({ hasText: seriesTitle }).click();
+      await read;
+      await collectionPage.openItemActions();
+      await expect(collectionPage.getItemDialogManageSeriesMetadataButton()).toHaveCount(0);
+    } finally {
+      releaseRead();
+    }
     await collectionPage.getItemDialogManageSeriesMetadataButton().click();
     await collectionPage.expandSeriesMetadataSeason(0);
+    await expect(collectionPage.getSeriesMetadataEpisodeInputs().first()).toHaveValue('3');
     await collectionPage.getSeriesMetadataEpisodeInputs().first().fill('1');
     await expect(collectionPage.getSeriesMetadataProgressWarning()).toBeVisible();
     await collectionPage.getSeriesMetadataSaveButton().click();

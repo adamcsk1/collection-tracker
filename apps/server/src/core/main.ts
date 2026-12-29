@@ -3,7 +3,7 @@ import fastifyCors from '@fastify/cors';
 import fastifyFormbody from '@fastify/formbody';
 import fastifyHelmet from '@fastify/helmet';
 import fastifyRateLimit from '@fastify/rate-limit';
-import { API_PREFIX } from '@shared/constants/api-const';
+import { API_PREFIX, MAX_API_BODY_BYTES } from '@shared/constants/api-const';
 import dotenv from 'dotenv';
 import fastify, { type FastifyRequest } from 'fastify';
 import { existsSync } from 'fs';
@@ -90,7 +90,7 @@ export const main = async () => {
 
     const app = fastify({
       trustProxy,
-      bodyLimit: 50 * 1024 * 1024,
+      bodyLimit: MAX_API_BODY_BYTES,
       routerOptions: { maxParamLength: SERVER_MAX_PARAM_LENGTH },
     });
     debugLog('Initializing fastify server');
@@ -121,6 +121,7 @@ export const main = async () => {
     debugLog('Applying rate limiting middleware');
     await app.register(fastifyCors, {
       origin: (requestOrigin, callback) => {
+        if (requestOrigin === undefined) return callback(null, false);
         if (process.env.CORS_ORIGIN === requestOrigin || process.env.CORS_ORIGIN === '*') callback(null, true);
         else callback(new Error(`Not allowed by CORS (invalid origin: ${requestOrigin})`), false);
       },

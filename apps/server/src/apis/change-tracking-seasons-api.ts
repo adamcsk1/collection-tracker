@@ -1,57 +1,38 @@
 import { API_PREFIX } from '@shared/constants/api-const';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import { TrackingSeasonsApiRequestModel, TrackingSeasonsApiResponseModel } from '@shared/models/api-model';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
 import { syncTrackingCompletedTagByExternalId } from '../core/database/repositories/collection';
-import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
-import { deleteCompletedEpisodesOutsideSeasonsByExternalId } from '../core/database/repositories/series-completed-episodes-repository';
+import {
+  findTrackingSeasonsByExternalId,
+  replaceTrackingSeasonsByExternalId,
+} from '../core/database/repositories/tracking-season-repository';
+import {
+  deleteCompletedEpisodesOutsideSeasonsByExternalId,
+  episodesExistInSeasons,
+  findCompletedEpisodesByExternalId,
+} from '../core/database/repositories/series-completed-episodes-repository';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
 import { normalizeTrackingSeasons } from '../core/utils/tracking-seasons-api-util';
-import { resolveTrackingSeriesTarget } from '../core/utils/tracking-series-target-util';
+import { updateTrackingSeries } from '../core/utils/tracking-series-target-util';
 
 export const register = (app: FastifyInstance): void => {
-  const handler = withErrorHandler(async (request, response) => {
-    const { externalIdentitySource, externalIdentityId } = request.params as Record<string, string>;
-    if (!isExternalItemIdentitySourceName(externalIdentitySource)) return response.code(400).send();
+  const handler = withErrorHandler((request, response) => {
     const db = getDatabase();
-    const query = (request.query ?? {}) as Record<string, unknown>;
-    const target = resolveTrackingSeriesTarget(
-      db,
-      request.usernameHash,
-      query.ownerShareCode,
-      externalIdentitySource,
-      externalIdentityId,
-      'update'
-    );
-    if (target.status !== 200) return response.code(target.status).send();
-    const targetExternalItemId = target.item.external_item_id ?? externalIdentityId;
-
-    const seasons = normalizeTrackingSeasons(request.body as TrackingSeasonsApiRequestModel);
-    if (!seasons) return response.code(400).send();
-
-    const savedSeasons = replaceTrackingSeasonsByExternalId(
-      db,
-      target.ownerHash,
-      target.item.external_provider,
-      targetExternalItemId,
-      seasons
-    );
-    deleteCompletedEpisodesOutsideSeasonsByExternalId(
-      db,
-      target.ownerHash,
-      target.item.external_provider,
-      targetExternalItemId,
-      savedSeasons
-    );
-    const item = syncTrackingCompletedTagByExternalId(
-      db,
-      target.ownerHash,
-      target.item.external_provider,
-      targetExternalItemId
-    );
-    const result: TrackingSeasonsApiResponseModel = { seasons: savedSeasons, item };
+    const body = request.body as TrackingSeasonsApiRequestModel;
+    const result = updateTrackingSeries<TrackingSeasonsApiResponseModel>(db, request, body?.hash, (...identity) => {
+      const seasons = normalizeTrackingSeasons(body);
+      if (!seasons) return 400;
+      const completed = findCompletedEpisodesByExternalId(db, ...identity);
+      // Only prune episodes the editor could see in the reviewed seasons.
+      const prunes = !episodesExistInSeasons(completed, seasons);
+      if (prunes && !episodesExistInSeasons(completed, findTrackingSeasonsByExternalId(db, ...identity))) return 409;
+      const savedSeasons = replaceTrackingSeasonsByExternalId(db, ...identity, seasons);
+      if (prunes) deleteCompletedEpisodesOutsideSeasonsByExternalId(db, ...identity, savedSeasons);
+      return { seasons: savedSeasons, item: syncTrackingCompletedTagByExternalId(db, ...identity)! };
+    });
+    if (typeof result === 'number') return response.code(result).send();
     response.send(result);
   });
 

@@ -2,9 +2,11 @@ import { DEFAULT_EXTERNAL_METADATA_PROVIDER } from '@shared/constants/external-m
 import { isExternalMetadataProviderName } from '@shared/utils/external-metadata-provider-util';
 import { CollectionItemApiModel } from '@shared/models/api-model';
 import Database from 'better-sqlite3';
+import { hashText } from '../../../crypto';
 import { findExternalItemIdentitiesByCanonicalItemId } from '../external-item-identity-repository';
 import { getUserShareCode } from '../user-repository';
 import { CollectionItemRow } from './collection-model';
+import { watchedCondition } from './collection-query';
 
 const getItemRelations = (db: Database.Database, itemId: number): { genre: string[]; tags: string[] } => ({
   genre: (
@@ -24,32 +26,20 @@ const hasCompletedTrackingTwin = (
   row: CollectionItemRow,
   viewerUsernameHash: string
 ): boolean => {
-  if (row.list_type === 'tracking' && row.content_type === 'movie') return row.watched_at !== null;
-  if (row.list_type === 'tracking' && row.content_type === 'book') return row.watched_at !== null;
-  if (row.list_type === 'tracking' && row.content_type === 'album') return row.watched_at !== null;
+  if (row.content_type === 'series') return false;
+  if (row.list_type === 'tracking') return row.watched_at !== null;
   if (row.list_type !== 'library' && row.list_type !== 'books' && row.list_type !== 'music') return false;
-  if (row.content_type !== 'movie' && row.content_type !== 'book' && row.content_type !== 'album') return false;
-  const externalProvider = row.external_provider;
-  const externalItemId = row.external_item_id ?? '';
   return Boolean(
     db
-      .prepare(
-        `SELECT 1
-         FROM collection_items tracking_item
-         LEFT JOIN collection_item_tracker_state tracker_state ON tracker_state.item_id = tracking_item.id
-           WHERE tracking_item.username_hash = ?
-             AND (
-               (tracking_item.canonical_item_id IS NOT NULL AND tracking_item.canonical_item_id = ?)
-               OR (tracking_item.external_provider = ? AND tracking_item.external_item_id = ?)
-             )
-             AND tracking_item.list_type = 'tracking'
-             AND tracking_item.content_type = ?
-             AND tracker_state.completed_at IS NOT NULL
-           LIMIT 1`
-      )
-      .get(viewerUsernameHash, row.canonical_item_id, externalProvider, externalItemId, row.content_type)
+      .prepare(`SELECT 1 FROM collection_items source WHERE source.id = ? AND ${watchedCondition('source')}`)
+      .get(row.id, viewerUsernameHash)
   );
 };
+
+export const getApiItemHash = (row: CollectionItemRow): string =>
+  row.list_type === 'tracking' || row.tracking_revision > 0
+    ? hashText(JSON.stringify([row.id, row.content_hash, row.tracking_revision]))
+    : row.content_hash;
 
 export const toApiItem = (
   db: Database.Database,
@@ -83,7 +73,7 @@ export const toApiItem = (
     contentType: row.content_type,
     favorite: row.favorite === 1,
     titleLower: row.title_lower,
-    hash: row.content_hash,
+    hash: getApiItemHash(row),
     listType: row.list_type,
     watched: hasCompletedTrackingTwin(db, row, viewerUsernameHash),
     watchedAt: row.watched_at,

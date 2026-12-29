@@ -3,7 +3,6 @@ import type {
   CollectionItemShareSelectionApiModel,
   CollectionItemShareSelectionPermissionsApiModel,
 } from '@shared/models/api-model';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
 import {
@@ -13,6 +12,7 @@ import {
 import { findUserByShareCode } from '../core/database/repositories/user-repository';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
+import { isValidCollectionIdentity } from '../core/utils/collection-item-util';
 import { findOwnedCollectionItemShareTarget } from '../core/utils/collection-item-share-target-util';
 import { parseListType } from '../core/utils/query-parse-util';
 
@@ -50,8 +50,7 @@ export const register = (app: FastifyInstance): void => {
       const { externalIdentitySource, externalIdentityId } = request.params as Record<string, string>;
       const body = request.body as { selections?: unknown } | undefined;
       if (
-        !isExternalItemIdentitySourceName(externalIdentitySource) ||
-        !externalIdentityId?.trim() ||
+        !isValidCollectionIdentity(externalIdentitySource, externalIdentityId) ||
         typeof body !== 'object' ||
         body === null ||
         Array.isArray(body) ||

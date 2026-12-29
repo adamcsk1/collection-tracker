@@ -12,6 +12,8 @@ http {
   include       /etc/nginx/mime.types;
   include       /etc/nginx/trusted-proxies.conf;
   default_type  application/octet-stream;
+  # A scoped delete carries two percent-encoded 512-character identities on one request line.
+  large_client_header_buffers 4 16k;
   # Temp paths writable by non-root user
   client_body_temp_path /var/cache/nginx/client_temp;
   proxy_temp_path       /var/cache/nginx/proxy_temp;
@@ -27,6 +29,12 @@ http {
 
   sendfile        on;
   keepalive_timeout  65;
+
+  # Location captures are decoded. Strip only the deployment prefix from the raw path and query.
+  map $request_uri $api_request_uri {
+    default "";
+    ~^\Q${BASE_PATH}\E(/api/.*)$ $1;
+  }
 
   server {
     listen 3001;
@@ -86,7 +94,7 @@ http {
     }
 
     # Photo payloads are bounded separately from ordinary API requests.
-    location ~ ^/(?:[^/]+/)?api/v1/ai/vision/recognize$ {
+    location = ${BASE_PATH}/api/v1/ai/vision/recognize {
       client_max_body_size 14m;
       proxy_set_header Host $host;
       proxy_set_header X-Real-IP $remote_addr;
@@ -97,7 +105,8 @@ http {
     }
 
     # Proxy API to Node server
-    location ~ ^/(?:[^/]+/)?api/(.*)$ {
+    location ${BASE_PATH}/api/ {
+      if ($api_request_uri = "") { return 400; }
       proxy_set_header Host $host;
       proxy_set_header X-Real-IP $remote_addr;
       proxy_set_header X-Forwarded-For $remote_addr;
@@ -105,7 +114,18 @@ http {
       proxy_connect_timeout 60s;
       proxy_send_timeout 300s;
       proxy_read_timeout 300s;
-      proxy_pass http://127.0.0.1:3000/api/$1$is_args$args;
+      proxy_pass http://127.0.0.1:3000$api_request_uri;
+
+      location = ${BASE_PATH}/api/v1/users/me/avatar {
+        # A 5 MiB avatar expands to almost 7 MiB in base64 JSON.
+        client_max_body_size 7m;
+        proxy_pass http://127.0.0.1:3000/api/v1/users/me/avatar$is_args$args;
+      }
+
+      location = ${BASE_PATH}/api/v1/users/me/imports {
+        client_max_body_size 50m;
+        proxy_pass http://127.0.0.1:3000/api/v1/users/me/imports$is_args$args;
+      }
     }
 
     # Optional: serve gz/brotli if present

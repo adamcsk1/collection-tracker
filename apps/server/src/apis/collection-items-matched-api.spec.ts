@@ -366,7 +366,7 @@ describe('collection-items-matched-api', () => {
     expect(response.send).toHaveBeenCalledWith({ error: 'Invalid cursor' });
   });
 
-  it.each(['', 'x'.repeat(4097)])('rejects invalid cursor length before database work', async (cursor) => {
+  it.each(['', 'x'.repeat(9217)])('rejects invalid cursor length before database work', async (cursor) => {
     const response = mockResponse();
     const request: any = {
       usernameHash: 'user',
@@ -384,17 +384,35 @@ describe('collection-items-matched-api', () => {
     prepareSpy.mockRestore();
   });
 
-  it('returns 400 when identities contain invalid values', async () => {
+  it('accepts a 512-character identity', async () => {
     const response = mockResponse();
-    const request: any = { usernameHash: 'user', body: { identities: [{ source: 'imdb', id: 'tt001' }, 42] } };
-    const { app, handlerPromise } = buildApp(request, response);
-
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', body: { identities: [{ source: 'omdb', id: 'x'.repeat(512) }] } },
+      response
+    );
     const { register } = await import('./collection-items-matched-api');
     register(app);
-
     await handlerPromise();
-    expect(response.code).toHaveBeenCalledWith(400);
+    expect(response.send).toHaveBeenCalledWith(expect.objectContaining({ data: [] }));
   });
+
+  it.each([42, { source: 'omdb', id: 'x'.repeat(513) }, { source: 'isbn', id: '9780306406156' }])(
+    'returns 400 for invalid identity %$',
+    async (invalidIdentity) => {
+      const response = mockResponse();
+      const request = {
+        usernameHash: 'user',
+        body: { identities: [{ source: 'imdb', id: 'tt001' }, invalidIdentity] },
+      };
+      const { app, handlerPromise } = buildApp(request, response);
+
+      const { register } = await import('./collection-items-matched-api');
+      register(app);
+
+      await handlerPromise();
+      expect(response.code).toHaveBeenCalledWith(400);
+    }
+  );
 
   it('returns 400 when identities exceed the request limit', async () => {
     const response = mockResponse();

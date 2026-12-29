@@ -7,7 +7,7 @@ import { ApiService } from '@services/api/api-service';
 import { ConfirmService } from '@services/confirm-service';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
 import { NgxSimpleSignalStoreService, provideStore } from 'ngx-simple-signal-store';
-import { EMPTY, of, throwError } from 'rxjs';
+import { EMPTY, of, Subject, throwError } from 'rxjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TagManagement } from './tag-management';
 import { TagManagementService } from './tag-management-service';
@@ -117,6 +117,16 @@ describe('TagManagement component', () => {
     ]);
   });
 
+  it('edits Unicode case variants independently', () => {
+    createComponent(['#Álom', '#álom']);
+    expect(api.getStatistics).toHaveBeenCalledWith({ exactTags: true });
+    component['onWeightChange']('#álom', 3);
+    expect(component['tagManagement']()).toEqual([
+      buildTagManagement('#Álom', {}),
+      buildTagManagement('#álom', { weight: 3 }),
+    ]);
+  });
+
   it('updates only one field and keeps existing values', () => {
     createComponent(['#tag']);
 
@@ -213,12 +223,19 @@ describe('TagManagement component', () => {
     expect(toastState.state.message()).toBe('Toast.TagManagementSaved');
   });
 
-  it('does not show success toast while pruning stale configs on load', () => {
-    tagManagementState.setState('configs', [buildTagManagement('#stale', { color: '#123456' })]);
-
-    createComponent(['#tag']);
-
+  it('keeps configs outside collection statistics on open and on the next edit', () => {
+    const otherLists = ['#tracking', '#up-next', '#wishlist'].map((tag) =>
+      buildTagManagement(tag, { color: '#123456' })
+    );
+    tagManagementState.setState('configs', [buildTagManagement('#library', {}), ...otherLists]);
+    createComponent(['#library']);
+    expect(tagManagementService.syncUserTagManagement).not.toHaveBeenCalled();
     expect(toastState.state.message()).toBe('');
+    component['onWeightChange']('#library', 7);
+    expect(tagManagementService.syncUserTagManagement).toHaveBeenCalledExactlyOnceWith([
+      buildTagManagement('#library', { weight: 7 }),
+      ...otherLists,
+    ]);
   });
 
   it('does not clear stored configs when collection tags load before tag management preload', () => {
@@ -330,6 +347,42 @@ describe('TagManagement component', () => {
     component['onTagColorChange']('#tag', '#123456');
 
     expect(toastState.state.message()).toBe('Toast.TagManagementSyncError');
+  });
+
+  it('prevents writes using the old tag while renaming', async () => {
+    const rename = new Subject<{ renamedItemCount: number }>();
+    tagManagementService.renameTag.mockReturnValueOnce(rename);
+    createComponent(['#old']);
+    component['onRenameTag']('#old', '#new');
+    await fixture.whenStable();
+    const list = fixture.nativeElement.querySelector('[data-test-id="tag-management-list"]');
+    const reset = fixture.nativeElement.querySelector('[data-test-id="tag-management-reset"]');
+    expect(list.hasAttribute('inert')).toBe(true);
+    expect(reset.disabled).toBe(true);
+    rename.error(new Error('rejected'));
+    await fixture.whenStable();
+    expect(list.hasAttribute('inert')).toBe(false);
+    expect(reset.disabled).toBe(false);
+  });
+
+  it('keeps a confirmed rename subscribed after navigation without refreshing the closed editor', () => {
+    const rename = new Subject<{ renamedItemCount: number }>();
+    tagManagementService.renameTag.mockReturnValueOnce(rename);
+    createComponent(['#old']);
+    component['onRenameTag']('#old', '#new');
+    fixture.destroy();
+    expect(rename.observed).toBe(true);
+    rename.next({ renamedItemCount: 1 });
+    rename.complete();
+    expect(api.getStatistics).toHaveBeenCalledOnce();
+  });
+
+  it('removes stale controls if the list cannot be reloaded after a successful rename', () => {
+    createComponent(['#old']);
+    api.getStatistics.mockReturnValueOnce(throwError(() => new Error('failed')));
+    component['onRenameTag']('#old', '#new');
+    expect(component['tagManagement']()).toEqual([]);
+    expect(toastState.state.message()).toBe('Toast.LoadStatisticsError');
   });
 
   it('renames a tag after confirmation and updates the list', () => {

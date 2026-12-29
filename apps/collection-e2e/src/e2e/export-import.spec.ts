@@ -5,7 +5,8 @@ import { buildMusicItem } from '../fixtures/musicbrainz';
 import { buildBooksItem } from '../fixtures/openlibrary';
 import { createExportImportPage } from '../page-objects/export-import.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
-import { expect, test } from '../support/test';
+import { createSettingsPage } from '../page-objects/settings.po';
+import { expect, seedSeriesTracking, test } from '../support/test';
 
 let exportImportPage: ReturnType<typeof createExportImportPage>;
 
@@ -107,6 +108,57 @@ test.describe('Export/Import — tag management export and import', () => {
   });
 });
 
+test('reloads tags and resets omitted preferences before the next edit after a full import', async ({
+  api,
+  autoLoginWithNewUser,
+  page,
+}) => {
+  await autoLoginWithNewUser();
+  const settings = createSettingsPage(page);
+  const settingsPath = '/api/v1/users/me/settings';
+  await api.request('POST', settingsPath, { theme: 'dark', animatedBackground: false });
+  await api.request('POST', '/api/v1/users/me/tags', [buildTagManagement('#old')]);
+  await settings.visitBasics();
+  await page.reload();
+  await expect(settings.getThemeSelect()).toHaveValue('dark');
+  await expect(settings.getAnimatedBackgroundCheckbox()).not.toBeChecked();
+  await settings.getNavToggle().click();
+  await settings.getNavLink('export-import').click();
+
+  const backup = {
+    type: 'collection-tracker-export',
+    version: 11,
+    userSettings: {},
+    collectionItems: [],
+    tagManagement: [buildTagManagement('#imported')],
+    trackingData: {},
+  };
+  await exportImportPage.getCollectionDataImportFileInput().setInputFiles({
+    name: 'backup.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(backup)),
+  });
+  const restoring = waitForApiResponse(page, 'POST', '/api/v1/users/me/imports');
+  await createMessageDialog(page).confirm('Collection data');
+  expect((await restoring).status()).toBe(200);
+  await expect(exportImportPage.getToastMessage()).toBeVisible();
+  const downloading = page.waitForEvent('download');
+  await exportImportPage.getTagManagementExportButton().click();
+  const path = test.info().outputPath('imported-tags.json');
+  await (await downloading).saveAs(path);
+  expect(JSON.parse(await readFile(path, 'utf8')).tagManagement).toEqual(backup.tagManagement);
+
+  await settings.getNavToggle().click();
+  await settings.getNavLink('basics').click();
+  await expect(settings.getThemeSelect()).toHaveValue('light');
+  await expect(settings.getAnimatedBackgroundCheckbox()).toBeChecked();
+  const saving = waitForApiResponse(page, 'POST', settingsPath);
+  await settings.getAnimatedBackgroundCheckbox().uncheck();
+  const saved = await saving;
+  expect(saved.status()).toBe(200);
+  expect(saved.request().postDataJSON()).toMatchObject({ theme: 'light', animatedBackground: false });
+});
+
 test.describe('Export/Import — collection data export', () => {
   const seriesImdbId = 'tt8400001';
   const watchedImdbId = 'tt8400002';
@@ -150,10 +202,10 @@ test.describe('Export/Import — collection data export', () => {
       ...buildCollectionItem('Export Tracker Movie', 'movie', watchedImdbId),
       listType: 'tracking',
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${seriesImdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, seriesImdbId, {
       seasons: [{ season: 1, episodes: 2, titles: ['Pilot', 'Second'] }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${seriesImdbId}/tracking/completed-episodes`, {
+    await seedSeriesTracking(api, seriesImdbId, {
       completedEpisodes: [{ season: 1, episode: 1 }],
     });
     await exportImportPage.visit();
@@ -272,6 +324,45 @@ test.describe('Export/Import — collection data export', () => {
     expect(trackingBody.page).toEqual({ limit: 100, hasMore: false, nextCursor: null });
     const trackingTitles = trackingBody.data.map((collectionItem) => collectionItem.title);
     expect(trackingTitles).toContain('Export Tracker Movie');
+  });
+
+  test('restores a normalized backup that grew beyond 1 MiB across list copies', async ({ api, page }) => {
+    const title = 'x'.repeat(1023) + 'İ';
+    const collectionItems = ['library', 'up-next', 'tracking', 'wishlist'].map((listType) => ({
+      ...buildCollectionItem(title),
+      listType,
+      watchedAt: null,
+      externalIds: Array.from({ length: 180 }, (_alias, index) => ({
+        source: 'omdb',
+        id: `${listType}-${index}`.padEnd(512, 'x'),
+      })),
+    }));
+    const backup = {
+      type: 'collection-tracker-export',
+      version: 11,
+      userSettings: {},
+      collectionItems,
+      tagManagement: [],
+      trackingData: {},
+    };
+    expect(Buffer.byteLength(JSON.stringify(backup))).toBeLessThan(1024 * 1024);
+    expect((await api.request('POST', '/api/v1/users/me/imports', backup)).status()).toBe(200);
+    const downloading = page.waitForEvent('download');
+    await exportImportPage.getCollectionDataExportButton().click();
+    const exportPath = test.info().outputPath('expanded-backup.json');
+    await (await downloading).saveAs(exportPath);
+    const restoring = waitForApiResponse(page, 'POST', '/api/v1/users/me/imports');
+    await exportImportPage.getCollectionDataImportFileInput().setInputFiles(exportPath);
+    await createMessageDialog(page).confirm('Collection data');
+    const restored = await restoring;
+    expect(restored.request().postDataBuffer()!.length).toBeGreaterThan(1024 * 1024);
+    expect(restored.status()).toBe(200);
+    const { data } = await (await api.request('GET', '/api/v1/users/me/export')).json();
+    expect(data.collectionItems).toHaveLength(4);
+    for (const copy of data.collectionItems) {
+      expect(copy.titleLower).toBe(title.toLowerCase());
+      expect(copy.externalIds).toHaveLength(722);
+    }
   });
 
   test('rejects obsolete collection data without changing the collection', async ({ api, page }) => {

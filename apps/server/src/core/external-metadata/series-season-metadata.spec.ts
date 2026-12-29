@@ -6,18 +6,18 @@ describe('fetchSeriesSeasonMetadata', () => {
     vi.clearAllMocks();
   });
 
-  it('uses the provider season capability when available', async () => {
-    const getSeriesSeasons = vi.fn(async () => [{ season: 1, episodes: 2, titles: ['One', 'Two'] }]);
+  it('keeps the partial flag for refresh but allows best-effort initialization', async () => {
+    const seasons = [{ season: 1, episodes: 2, titles: ['One', 'Two'] }];
+    const getSeriesSeasons = vi.fn(async () => ({ seasons, partial: true }));
     vi.doMock('./external-metadata-provider-factory', () => ({
       getExternalMetadataProviderByName: (providerName: string) =>
         providerName === 'test' ? { name: 'test', search: vi.fn(), getItem: vi.fn(), getSeriesSeasons } : null,
     }));
 
-    const { fetchSeriesSeasonMetadata } = await import('./series-season-metadata');
+    const { fetchSeriesSeasonMetadata, tryFetchSeriesSeasonMetadata } = await import('./series-season-metadata');
 
-    await expect(fetchSeriesSeasonMetadata('test', 'tt-series')).resolves.toEqual([
-      { season: 1, episodes: 2, titles: ['One', 'Two'] },
-    ]);
+    await expect(fetchSeriesSeasonMetadata('test', 'tt-series')).resolves.toEqual({ seasons, partial: true });
+    await expect(tryFetchSeriesSeasonMetadata('test', 'tt-series')).resolves.toEqual(seasons);
     expect(getSeriesSeasons).toHaveBeenCalledWith('tt-series');
   });
 
@@ -28,7 +28,7 @@ describe('fetchSeriesSeasonMetadata', () => {
 
     const { fetchSeriesSeasonMetadata } = await import('./series-season-metadata');
 
-    await expect(fetchSeriesSeasonMetadata('test', 'tt-series')).resolves.toEqual([]);
+    await expect(fetchSeriesSeasonMetadata('test', 'tt-series')).resolves.toEqual({ seasons: [] });
   });
 
   it('propagates season lookup failures', async () => {

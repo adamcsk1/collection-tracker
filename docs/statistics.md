@@ -29,9 +29,15 @@ available completion statistics. No dates or planned years are backfilled.
 
 Collection totals use the existing readable folded library scope, including shared items. Total, favorites, media,
 genre, and tag selections show title lists without navigating away. Release years and user rating bands are descriptive.
-Genre and tag counts combine case variants and count each matching list entry once, matching the title filters.
+Genre and tag counts combine Unicode case variants and count each matching list entry once, matching the title
+filters. For example, `#Álom` and `#álom` share one count, but `#Alom` is a different tag.
+Tag Management requests `GET /api/v1/collection-items/statistics?exactTags=true` to show separate controls
+for `#Álom` and `#álom`. Each spelling can have its own configuration and be renamed independently.
 Long breakdowns show ten rows initially and expand on demand. Status distributions describe library items using the
-viewer's tracking twins; they are not counts of every tracking entry.
+viewer's tracking twins; they are not counts of every tracking entry. As in collection search, a title counts as tracked
+only when exactly one of the viewer's trackers matches by canonical ID, external ID, or an alias from either account,
+and the media types agree. For example, a shared book can show progress from a tracked ISBN edition. If two tracked
+editions match, neither contributes progress or completion to that title.
 
 ## API and persistence
 

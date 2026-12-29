@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import {
   ChangeDetectionStrategy,
   Component,
@@ -23,9 +24,14 @@ import { ApiService } from '@services/api/api-service';
 import { ConfirmService } from '@services/confirm-service';
 import { PortalService } from '@services/portal-service';
 import { DEFAULT_EXTERNAL_METADATA_PROVIDER } from '@shared/constants/external-metadata-const';
-import { MAX_SERIES_EPISODES, MAX_SERIES_SEASONS } from '@shared/constants/tracking-const';
-import { CollectionItemApiModel, TrackingSeasonMetadataModel } from '@shared/models/api-model';
+import { MAX_EPISODE_TITLE_LENGTH, MAX_SERIES_EPISODES, MAX_SERIES_SEASONS } from '@shared/constants/tracking-const';
+import {
+  CollectionItemApiModel,
+  TrackingCompletedEpisodeModel,
+  TrackingSeasonMetadataModel,
+} from '@shared/models/api-model';
 import { ExternalMetadataProviderModel } from '@shared/models/external-metadata-model';
+import { isEpisodeTitle } from '@shared/utils/episode-title-util';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
 import { firstValueFrom } from 'rxjs';
 
@@ -51,9 +57,10 @@ export class SeriesSeasonMetadataDialog implements OnInit {
   private readonly dialogShell = viewChild(DialogShell);
   private readonly providers = signal<ExternalMetadataProviderModel[]>([]);
   private readonly baseline = signal<TrackingSeasonMetadataModel[]>([]);
+  private baselineHash = '';
   private discardPending = false;
   protected readonly busy = signal(false);
-  protected readonly updateFailed = signal(false);
+  protected readonly updateFailed = signal<'error' | 'conflict' | null>(null);
   protected readonly expandedSeason = signal<number | null>(null);
   public readonly itemTitle = input('');
   public readonly imdbId = input<string | undefined>();
@@ -62,9 +69,14 @@ export class SeriesSeasonMetadataDialog implements OnInit {
   public readonly ownerShareCode = input<string | undefined>();
   public readonly canUpdate = input(true);
   public readonly initialSeasons = input<TrackingSeasonMetadataModel[]>([]);
-  public readonly saved = input<(seasons: TrackingSeasonMetadataModel[], item?: CollectionItemApiModel) => void>(
-    () => undefined
-  );
+  public readonly initialHash = input.required<string>();
+  public readonly saved = input<
+    (
+      seasons: TrackingSeasonMetadataModel[],
+      item: CollectionItemApiModel,
+      completedEpisodes?: TrackingCompletedEpisodeModel[]
+    ) => void
+  >(() => undefined);
   public readonly closed = input<() => void>(() => this.portal.close(this.element.nativeElement));
   protected readonly translations = {
     title: computed(() => this.ngxSignalTranslate.translate('Title.SeriesMetadata')),
@@ -77,7 +89,11 @@ export class SeriesSeasonMetadataDialog implements OnInit {
     save: computed(() => this.ngxSignalTranslate.translate('Save')),
     close: computed(() => this.ngxSignalTranslate.translate('Close')),
     cancel: computed(() => this.ngxSignalTranslate.translate('Dialog.Cancel')),
-    updateError: computed(() => this.ngxSignalTranslate.translate('Metadata.UpdateError')),
+    updateError: computed(() =>
+      this.updateFailed() === 'conflict'
+        ? this.ngxSignalTranslate.translate('Message.SeriesConflict')
+        : this.ngxSignalTranslate.translate('Metadata.UpdateError')
+    ),
     actions: computed(() => this.ngxSignalTranslate.translate('Metadata.Actions')),
     progressWarning: computed(() => this.ngxSignalTranslate.translate('Metadata.ProgressWarning')),
     seasonSummaries: computed(() =>
@@ -91,6 +107,9 @@ export class SeriesSeasonMetadataDialog implements OnInit {
     refreshSeriesMetadata: computed(() => this.ngxSignalTranslate.translate('RefreshSeriesMetadata')),
     removeSeriesMetadata: computed(() => this.ngxSignalTranslate.translate('RemoveSeriesMetadata')),
     validation: computed(() => this.ngxSignalTranslate.translate('Validation.SeriesMetadata')),
+    episodeTitleError: computed(() =>
+      this.ngxSignalTranslate.translate('Validation.SeriesMetadataEpisodeTitle', { max: `${MAX_EPISODE_TITLE_LENGTH}` })
+    ),
     seasonHint: computed(() =>
       this.ngxSignalTranslate.translate('Message.SeriesMetadataSeasonRange', { max: `${MAX_SERIES_SEASONS}` })
     ),
@@ -127,7 +146,11 @@ export class SeriesSeasonMetadataDialog implements OnInit {
   protected readonly seasons = computed(() =>
     this.formModel().seasons.map((season) => ({ season: season.season, episodes: season.episodes }))
   );
-  protected readonly valid = computed(() => !this.form().invalid());
+  protected readonly isEpisodeTitle = isEpisodeTitle;
+  protected readonly invalidTitles = computed(() =>
+    this.formModel().seasons.some((season) => season.titles?.some((title) => !isEpisodeTitle(title)))
+  );
+  protected readonly valid = computed(() => !this.form().invalid() && !this.invalidTitles());
   protected readonly hasChanges = computed(
     () => JSON.stringify(this.formModel().seasons) !== JSON.stringify(this.baseline())
   );
@@ -189,7 +212,7 @@ export class SeriesSeasonMetadataDialog implements OnInit {
   }
 
   public ngOnInit(): void {
-    this.resetForm(this.initialSeasons());
+    this.resetForm(this.initialSeasons(), this.initialHash());
     this.api
       .getExternalMetadataProviders()
       .pipe(takeUntilDestroyed(this.destroyRef))
@@ -203,7 +226,8 @@ export class SeriesSeasonMetadataDialog implements OnInit {
     return this.externalItemId() ?? this.imdbId() ?? '';
   }
 
-  private resetForm(seasons: TrackingSeasonMetadataModel[]): void {
+  private resetForm(seasons: TrackingSeasonMetadataModel[], hash: string): void {
+    this.baselineHash = hash;
     this.form().reset({
       seasons: seasons.map((season) => ({
         season: season.season,
@@ -232,6 +256,7 @@ export class SeriesSeasonMetadataDialog implements OnInit {
       const seasons = [...metadata.seasons];
       const season = { ...seasons[seasonIndex] };
       const titles = [...(season.titles ?? [])];
+      while (titles.length < episodeIndex) titles.push('');
       titles[episodeIndex] = title;
       season.titles = titles;
       seasons[seasonIndex] = season;
@@ -261,7 +286,7 @@ export class SeriesSeasonMetadataDialog implements OnInit {
   protected async onSave(): Promise<void> {
     if (!this.valid() || !this.canUpdate() || this.busy()) return;
     this.busy.set(true);
-    this.updateFailed.set(false);
+    this.updateFailed.set(null);
     try {
       if (
         this.reducesMetadata() &&
@@ -277,22 +302,19 @@ export class SeriesSeasonMetadataDialog implements OnInit {
       const seasons = this.formModel()
         .seasons.map((season) => ({ season: season.season, episodes: season.episodes, titles: season.titles }))
         .sort((firstSeason, secondSeason) => firstSeason.season - secondSeason.season);
-      const ownerShareCode = this.ownerShareCode();
-      const updateRequest = ownerShareCode
-        ? this.api.updateTrackingSeasonsByExternalId(
-            this.externalProvider(),
-            this.providerItemId(),
-            { seasons },
-            ownerShareCode
-          )
-        : this.api.updateTrackingSeasonsByExternalId(this.externalProvider(), this.providerItemId(), { seasons });
+      const updateRequest = this.api.updateTrackingSeasonsByExternalId(
+        this.externalProvider(),
+        this.providerItemId(),
+        { hash: this.baselineHash, seasons },
+        this.ownerShareCode()
+      );
       const result = await firstValueFrom(updateRequest);
-      this.resetForm(result.seasons);
+      this.resetForm(result.seasons, result.item.hash);
       this.saved()(result.seasons, result.item);
       this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SeriesMetadataSaved'));
       this.closed()();
-    } catch {
-      this.updateFailed.set(true);
+    } catch (error) {
+      this.setUpdateError(error);
     } finally {
       this.busy.set(false);
     }
@@ -300,6 +322,10 @@ export class SeriesSeasonMetadataDialog implements OnInit {
 
   protected onClose(): void {
     this.dialogShell()?.close();
+  }
+
+  private setUpdateError(error: unknown): void {
+    this.updateFailed.set(error instanceof HttpErrorResponse && error.status === 409 ? 'conflict' : 'error');
   }
 
   protected async onActionSelected(actionId: string): Promise<void> {
@@ -310,7 +336,7 @@ export class SeriesSeasonMetadataDialog implements OnInit {
   protected async onRefreshSeriesMetadata(): Promise<void> {
     if (!this.canUpdate() || this.busy() || !this.supportsRefresh()) return;
     this.busy.set(true);
-    this.updateFailed.set(false);
+    this.updateFailed.set(null);
     try {
       const confirmed = await firstValueFrom(
         this.confirm.open(this.ngxSignalTranslate.translate('Confirm.RefreshSeriesMetadata'), {
@@ -330,14 +356,14 @@ export class SeriesSeasonMetadataDialog implements OnInit {
             this.ownerShareCode()
           )
         );
-        this.resetForm(result.seasons);
-        this.saved()(result.seasons, result.item);
+        this.resetForm(result.seasons, result.item.hash);
+        this.saved()(result.seasons, result.item, result.completedEpisodes);
         this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SeriesMetadataRefreshed'));
       } finally {
         this.spinnerLoadingState.setState('show', false);
       }
-    } catch {
-      this.updateFailed.set(true);
+    } catch (error) {
+      this.setUpdateError(error);
     } finally {
       this.busy.set(false);
     }
@@ -346,7 +372,7 @@ export class SeriesSeasonMetadataDialog implements OnInit {
   protected async onRemoveSeriesMetadata(): Promise<void> {
     if (!this.canUpdate() || this.busy() || !this.baseline().length) return;
     this.busy.set(true);
-    this.updateFailed.set(false);
+    this.updateFailed.set(null);
     try {
       const confirmed = await firstValueFrom(
         this.confirm.open(this.ngxSignalTranslate.translate('Confirm.RemoveSeriesMetadata'), {
@@ -361,14 +387,15 @@ export class SeriesSeasonMetadataDialog implements OnInit {
         this.api.deleteTrackingSeasonsByExternalId(
           this.externalProvider(),
           this.providerItemId(),
+          this.baselineHash,
           this.ownerShareCode()
         )
       );
-      this.resetForm(result.seasons);
+      this.resetForm(result.seasons, result.item.hash);
       this.saved()(result.seasons, result.item);
       this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SeriesMetadataDeleted'));
-    } catch {
-      this.updateFailed.set(true);
+    } catch (error) {
+      this.setUpdateError(error);
     } finally {
       this.busy.set(false);
     }

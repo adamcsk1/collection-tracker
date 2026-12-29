@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getDatabase } from '../../database';
-import { searchCollectionItems } from './collection-read-repository';
+import {
+  findAllCollectionItemsByUser,
+  findCollectionItemByExternalIdOrCanonicalItemId,
+  findMetadataRefreshBatch,
+  findMetadataRefreshTargets,
+  findTrackingCopiesForSources,
+  hasConflictingCanonicalItems,
+  searchCollectionItems,
+} from './collection-read-repository';
 import { replaceCollectionItemSelections, upsertShare } from '../share-repository';
 import type { CollectionItemRow } from './collection-model';
 
@@ -14,7 +22,7 @@ const insertItem = (
   usernameHash: string,
   externalItemId: string,
   title: string,
-  listType: 'library' | 'books' = 'library',
+  listType: 'library' | 'books' | 'tracking' = 'library',
   contentType: 'movie' | 'series' | 'book' = 'movie'
 ): void => {
   getDatabase()
@@ -62,6 +70,122 @@ describe('collection-read-repository scoped reads', () => {
   afterEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+  });
+
+  it('exports newest first across lists, breaking timestamp ties by row ID', () => {
+    insertUser('viewer');
+    insertItem('viewer', 'tt0000001', 'First');
+    insertItem('viewer', 'OL1W', 'Second', 'books', 'book');
+    insertItem('viewer', 'tt0000002', 'Third');
+    const db = getDatabase();
+    db.prepare("UPDATE collection_items SET created_at = '2026-01-01'").run();
+    expect(findAllCollectionItemsByUser(db, 'viewer').map((item) => item.title)).toEqual(['Third', 'Second', 'First']);
+  });
+
+  it('keeps the physical row identity and revision in refresh batches', () => {
+    insertUser('viewer');
+    insertItem('viewer', 'OL1W', 'Work', 'books', 'book');
+    insertItem('viewer', 'OL1W', 'Work', 'tracking', 'book');
+    const database = getDatabase();
+    const targets = findMetadataRefreshTargets(database, 'viewer');
+    const [tracker, book] = findMetadataRefreshBatch(database, targets);
+    expect(tracker.id).not.toBe(book.id);
+    database
+      .prepare('INSERT INTO collection_item_tracker_state (item_id, progress_current) VALUES (?, 1)')
+      .run(tracker.id);
+    expect(findMetadataRefreshBatch(database, targets)).toEqual([book]);
+    expect(findMetadataRefreshBatch(database, findMetadataRefreshTargets(database, 'viewer'))).toEqual([
+      {
+        ...tracker,
+        progress_current: 1,
+        tracking_revision: tracker.tracking_revision + 1,
+        progress_revision: tracker.progress_revision + 1,
+      },
+      book,
+    ]);
+  });
+
+  it('uses supplied aliases only when the exact identity is missing in the requested list', () => {
+    insertUser('viewer');
+    insertItem('viewer', 'first', 'First');
+    insertItem('viewer', 'second', 'Second');
+    insertItem('viewer', 'second', 'Second', 'tracking');
+    const database = getDatabase();
+    database
+      .prepare(
+        `INSERT INTO external_item_identities
+        (username_hash, canonical_item_id, external_provider, external_item_id) VALUES (?, ?, ?, ?)`
+      )
+      .run('viewer', 'movie:second', 'omdb', 'alias');
+    const find = (list: 'library' | 'tracking') =>
+      findCollectionItemByExternalIdOrCanonicalItemId(database, 'viewer', 'imdb', 'first', list, [
+        { source: 'imdb', id: 'tt1234567' },
+        { source: 'omdb', id: 'alias' },
+      ]);
+    expect(find('library')?.external_item_id).toBe('first');
+    expect(find('tracking')?.external_item_id).toBe('second');
+  });
+
+  it('looks up each duplicate candidate by canonical ID instead of rescanning aliases for every item', () => {
+    const database = getDatabase();
+    const prepare = vi.spyOn(database, 'prepare');
+    findCollectionItemByExternalIdOrCanonicalItemId(database, 'viewer', 'omdb', 'missing', 'library', [
+      { source: 'imdb', id: 'tt1234567' },
+    ]);
+    const query = prepare.mock.calls.at(-1)?.[0];
+    prepare.mockRestore();
+    const plan = database.prepare(`EXPLAIN QUERY PLAN ${query}`).all('["imdb:tt1234567"]', 'viewer', 'library');
+    expect(plan).toContainEqual(
+      expect.objectContaining({ detail: expect.stringMatching(/SEARCH collection_items .*canonical_item_id=\?/) })
+    );
+  });
+
+  it('counts distinct saved identities across lists, not inferred IDs or other accounts', () => {
+    insertUser('viewer');
+    insertUser('owner');
+    insertItem('viewer', 'first', 'First');
+    insertItem('viewer', 'first', 'First', 'tracking');
+    insertItem('owner', 'other', 'Other');
+    const candidates = ['movie:first', 'movie:other', 'movie:inferred'];
+    expect(hasConflictingCanonicalItems(getDatabase(), 'viewer', candidates)).toBe(false);
+    insertItem('viewer', 'other', 'Other', 'tracking');
+    expect(hasConflictingCanonicalItems(getDatabase(), 'viewer', candidates)).toBe(true);
+  });
+
+  it('counts an exact and alias match once and skips a work matching two tracked editions', () => {
+    insertUser('viewer');
+    insertUser('owner');
+    insertGrant('owner', 'viewer', 'books', 'book');
+    insertItem('owner', 'OL1W', 'Work', 'books', 'book');
+    insertItem('viewer', 'OL1W', 'Work', 'tracking', 'book');
+    insertItem('viewer', '9780306406157', 'Edition', 'tracking', 'book');
+    const db = getDatabase();
+    const addIdentity = db.prepare(`INSERT INTO external_item_identities
+      (username_hash, canonical_item_id, external_provider, external_item_id) VALUES (?, ?, ?, ?)`);
+    addIdentity.run('owner', 'book:OL1W', 'openlibrary', 'OL1W');
+    addIdentity.run('viewer', 'book:OL1W', 'openlibrary', 'OL1W');
+    db.prepare(
+      `INSERT INTO collection_item_tracker_state (item_id, completed_at)
+       SELECT id, CURRENT_TIMESTAMP FROM collection_items WHERE list_type = 'tracking'`
+    ).run();
+    const completed = () => searchCollectionItems(db, 'viewer', { filters: { watched: true }, limit: 10 }).items;
+    expect(findTrackingCopiesForSources(db, 'viewer', 'owner', 'book')).toMatchObject([{ external_item_id: 'OL1W' }]);
+    expect(completed()).toMatchObject([{ externalItemId: 'OL1W', watched: true }]);
+    addIdentity.run('viewer', 'book:9780306406157', 'isbn', '9780306406157');
+    addIdentity.run('owner', 'book:OL1W', 'isbn', '9780306406157');
+    expect(findTrackingCopiesForSources(db, 'viewer', 'owner', 'book')).toEqual([]);
+    expect(completed()).toEqual([]);
+    expect(searchCollectionItems(db, 'viewer', { limit: 10 }).items).toMatchObject([{ watched: false }]);
+
+    db.prepare(
+      "UPDATE collection_items SET list_type = 'wishlist' WHERE username_hash = 'viewer' AND external_item_id = 'OL1W'"
+    ).run();
+    expect(completed()).toMatchObject([{ externalItemId: 'OL1W', watched: true }]);
+    expect(findTrackingCopiesForSources(db, 'viewer', 'owner', 'book')).toEqual([]);
+
+    insertItem('owner', 'OL2W', 'Another work', 'books', 'book');
+    insertItem('viewer', 'OL2W', 'Another work', 'tracking', 'book');
+    expect(findTrackingCopiesForSources(db, 'viewer', 'owner', 'book')).toMatchObject([{ external_item_id: 'OL2W' }]);
   });
 
   it('applies own/shared filters, exact content grants, and folded books', () => {
@@ -142,6 +266,20 @@ describe('collection-read-repository scoped reads', () => {
     expect(secondPage.page).toEqual({ limit: 2, hasMore: false, nextCursor: null });
     expect([...firstPage.items, ...secondPage.items].map((item) => item.externalItemId)).toHaveLength(3);
     expect(new Set([...firstPage.items, ...secondPage.items].map((item) => item.externalItemId)).size).toBe(3);
+  });
+
+  it.each(['🎬', '界', 'İ'])('paginates duplicate maximum-length %s titles', (character) => {
+    insertUser('viewer');
+    const title = character.repeat(1024);
+    insertItem('viewer', 'one', title);
+    insertItem('viewer', 'two', title);
+    const filters = { orderBy: 'alphabet', orderDirection: 'desc' } as const;
+    const first = searchCollectionItems(getDatabase(), 'viewer', { filters, limit: 1 });
+    const cursor = first.page.nextCursor!;
+    expect(cursor.length).toBeGreaterThan(4096);
+    const second = searchCollectionItems(getDatabase(), 'viewer', { filters, cursor, limit: 1 });
+    expect([...first.items, ...second.items].map((item) => item.externalItemId)).toEqual(['two', 'one']);
+    expect(second.page.hasMore).toBe(false);
   });
 
   it('does not shift a created-desc page when a newer item is inserted', () => {

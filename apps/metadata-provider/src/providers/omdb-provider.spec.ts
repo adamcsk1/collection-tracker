@@ -163,24 +163,44 @@ describe('OmdbExternalMetadataProvider', () => {
     });
   });
 
-  it('returns series season metadata while ignoring failed season requests', async () => {
+  it('returns complete metadata only when all advertised seasons are present', async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ totalSeasons: '1' }))
+      .mockResolvedValueOnce(Response.json({ Episodes: [{ Title: 'Pilot' }] }));
+    await expect(provider.getSeriesSeasons('tt-series')).resolves.toEqual({
+      seasons: [{ season: 1, episodes: 1, titles: ['Pilot'] }],
+    });
+  });
+
+  it('flags truncated episode lists as partial', async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ totalSeasons: '1' }))
+      .mockResolvedValueOnce(Response.json({ Episodes: Array(101).fill({}) }));
+    await expect(provider.getSeriesSeasons('tt-series')).resolves.toMatchObject({
+      partial: true,
+      seasons: [{ season: 1, episodes: 100 }],
+    });
+  });
+
+  it('keeps usable seasons for initialization but flags failed season requests as partial', async () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce({ ok: true, json: async () => ({ totalSeasons: '2' }) } as Response)
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({ Episodes: [{ Title: 'Pilot' }, { Title: 42 }] }),
       } as Response)
-      .mockResolvedValueOnce({ ok: false, status: 500 } as Response);
+      .mockResolvedValueOnce({ ok: false, status: 503 } as Response);
 
-    await expect(provider.getSeriesSeasons('tt-series')).resolves.toEqual([
-      { season: 1, episodes: 2, titles: ['Pilot', ''] },
-    ]);
-    expect(errorLog).toHaveBeenCalledWith('omdb season fetch season=2 error=omdb responded with 500');
+    await expect(provider.getSeriesSeasons('tt-series')).resolves.toEqual({
+      seasons: [{ season: 1, episodes: 2, titles: ['Pilot', ''] }],
+      partial: true,
+    });
+    expect(errorLog).toHaveBeenCalledWith('omdb season fetch season=2 error=omdb responded with 503');
   });
 
   it('logs a failed initial series lookup while keeping best-effort behavior', async () => {
     vi.mocked(fetch).mockRejectedValue(new DOMException('private upstream data', 'TimeoutError'));
-    await expect(provider.getSeriesSeasons('tt-series')).resolves.toEqual([]);
+    await expect(provider.getSeriesSeasons('tt-series')).resolves.toEqual({ seasons: [] });
     expect(errorLog).toHaveBeenCalledWith('omdb series info fetch error=Metadata request timed out or was aborted');
   });
 });

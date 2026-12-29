@@ -152,6 +152,16 @@ export const replaceCompletedEpisodes = (
   return findCompletedEpisodes(db, usernameHash, imdbId);
 };
 
+export const clearCompletedEpisodesByItemId = (db: Database.Database, itemId: number): boolean => {
+  const { changes } = db.prepare('DELETE FROM series_completed_episodes WHERE item_id = ?').run(itemId);
+  // An empty clear still cancels completion waiting for season metadata.
+  if (!changes)
+    db.prepare(
+      'UPDATE collection_items SET tracking_revision = tracking_revision + 1, progress_revision = progress_revision + 1 WHERE id = ?'
+    ).run(itemId);
+  return changes > 0;
+};
+
 export const replaceCompletedEpisodesByExternalId = (
   db: Database.Database,
   usernameHash: string,
@@ -163,8 +173,8 @@ export const replaceCompletedEpisodesByExternalId = (
   if (!itemId) return [];
 
   const transaction = db.transaction(() => {
+    if (!episodes.length) return clearCompletedEpisodesByItemId(db, itemId);
     db.prepare('DELETE FROM series_completed_episodes WHERE item_id = ?').run(itemId);
-
     const insert = db.prepare(
       `INSERT INTO series_completed_episodes (item_id, season, episode)
        VALUES (?, ?, ?)`
@@ -254,20 +264,48 @@ export const markAllEpisodesCompleted = (
   return replaceCompletedEpisodes(db, usernameHash, imdbId, episodes);
 };
 
+export const episodesExistInSeasons = (
+  completedEpisodes: TrackingCompletedEpisodeModel[],
+  seasons: TrackingSeasonMetadataModel[]
+): boolean => {
+  const counts = new Map(seasons.map(({ season, episodes }) => [season, episodes]));
+  return completedEpisodes.every(({ season, episode }) => episode <= (counts.get(season) ?? 0));
+};
+
 export const markAllEpisodesCompletedByExternalId = (
   db: Database.Database,
   usernameHash: string,
   externalProvider: string,
   externalItemId: string,
   seasons: TrackingSeasonMetadataModel[]
-): TrackingCompletedEpisodeModel[] => {
+): { completedEpisodes: TrackingCompletedEpisodeModel[]; changed: boolean } | null => {
+  const itemId = findTrackingItemIdByExternalId(db, usernameHash, externalProvider, externalItemId);
+  if (!itemId) return { completedEpisodes: [], changed: false };
+  const existing = findCompletedEpisodesByItemId(db, itemId);
+  if (!episodesExistInSeasons(existing, seasons)) return null;
   const episodes: TrackingCompletedEpisodeModel[] = [];
   for (const season of seasons) {
     for (let episode = 1; episode <= season.episodes; episode++) {
       episodes.push({ season: season.season, episode });
     }
   }
-  return replaceCompletedEpisodesByExternalId(db, usernameHash, externalProvider, externalItemId, episodes);
+  if (
+    existing.length === episodes.length &&
+    existing.every(
+      (episode, index) => episode.season === episodes[index].season && episode.episode === episodes[index].episode
+    )
+  )
+    return { completedEpisodes: existing, changed: false };
+  return {
+    completedEpisodes: replaceCompletedEpisodesByExternalId(
+      db,
+      usernameHash,
+      externalProvider,
+      externalItemId,
+      episodes
+    ),
+    changed: true,
+  };
 };
 
 export const deleteCompletedEpisodes = (db: Database.Database, usernameHash: string, imdbId: string): void => {

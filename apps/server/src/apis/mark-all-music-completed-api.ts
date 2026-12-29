@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
 import { markAllMusicAsCompleted } from '../core/database/repositories/tracking-music-repository';
 import { findAccessibleShareItemIds } from '../core/database/repositories/share-repository';
-import { findUserByShareCode } from '../core/database/repositories/user-repository';
+import { resolveCollectionOwner } from '../core/utils/collection-item-share-target-util';
 import { jwtGuard } from '../core/jwt';
 import { debugLog } from '../core/logger';
 import { withErrorHandler } from '../core/utils/api-error-handler';
@@ -16,20 +16,15 @@ export const register = (app: FastifyInstance): void => {
     withErrorHandler(async (request, response) => {
       const db = getDatabase();
       const query = (request.query ?? {}) as Record<string, unknown>;
-      const ownerHash =
-        typeof query.ownerShareCode === 'string'
-          ? findUserByShareCode(db, query.ownerShareCode)?.username_hash
-          : request.usernameHash;
-      if (!ownerHash) {
-        return response.code(404).send();
-      }
+      const ownerHash = resolveCollectionOwner(db, request.usernameHash, query.ownerShareCode);
+      if (typeof ownerHash === 'number') return response.code(ownerHash).send();
 
       const access = findAccessibleShareItemIds(db, request.usernameHash, ownerHash, 'music', ['album'], 'read');
       if (!access.authorized) {
         return response.code(403).send();
       }
 
-      await debugLog(
+      void debugLog(
         `POST /collection-items/actions/mark-music-completed source owner resolved: ownerShareCode=${query.ownerShareCode ?? ''}, requester=${request.usernameHash}, sourceOwner=${ownerHash}`
       );
       const changedCount = markAllMusicAsCompleted(db, request.usernameHash, ownerHash, access.itemIds);

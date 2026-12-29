@@ -5,7 +5,7 @@ import { buildOmdbItem, buildOmdbSearchResult } from '../fixtures/omdb';
 import { createCollectionPage } from '../page-objects/collection.po';
 import { createCommonPage } from '../page-objects/common.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
-import { expect, test, type ApiClient } from '../support/test';
+import { expect, seedSeriesTracking, test, waitForApiResponse, type ApiClient } from '../support/test';
 import { fillAutocomplete } from '../support/input-util';
 
 let collectionPage: ReturnType<typeof createCollectionPage>;
@@ -400,6 +400,62 @@ test.describe('Collection — cursor pagination', () => {
     expect(new Set(renderedTitles).size).toBe(55);
     expect(renderedTitles.sort()).toEqual([...titles].sort());
   });
+
+  test('continues a GET page by POST when a Unicode title makes the cursor too long for the URL', async ({
+    page,
+    api,
+  }) => {
+    const search = '日'.repeat(300);
+    const items = buildCollectionItems([...titles.slice(0, 49), '📺'.repeat(1024), '🧪 Final']);
+    await seedItems(
+      api,
+      items.map((item) => ({ ...item, plot: search }))
+    );
+    const first = itemsResponse(page, ['orderBy=alphabet', 'orderDirection=asc', 'search=']);
+    await collectionPage.visitLibraryWithQuery(
+      `orderBy=alphabet&orderDirection=asc&search=${encodeURIComponent(search)}`
+    );
+    const { page: firstPage } = await (await first).json();
+    expect(firstPage.nextCursor.length).toBeGreaterThan(4096);
+    await expect(collectionPage.getListItems()).toHaveCount(50);
+
+    const next = waitForApiResponse(page, 'POST', '/api/v1/collection-items/search');
+    await collectionPage.getList().evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+      element.dispatchEvent(new Event('scroll'));
+    });
+    const response = await next;
+    expect(response.request().postDataJSON()).toMatchObject({
+      search,
+      cursor: firstPage.nextCursor,
+      limit: 50,
+      orderBy: 'alphabet',
+      orderDirection: 'asc',
+    });
+    expect((await response.json()).page).toEqual({ limit: 50, hasMore: false, nextCursor: null });
+    await expect(collectionPage.getListItems()).toHaveCount(51);
+    await expect(collectionPage.getListItems().last()).toHaveText('🧪 Final');
+  });
+
+  test('searches long pasted text without an oversized autocomplete request', async ({ page, api }) => {
+    const search = '日'.repeat(2000);
+    await seedItems(api, [
+      { ...buildCollectionItem('Full match', 'movie', 'tt9000021'), plot: search },
+      { ...buildCollectionItem('Partial match', 'movie', 'tt9000022'), plot: search.slice(1) },
+    ]);
+    await collectionPage.visit();
+    await expect(collectionPage.getListItems()).toHaveCount(2);
+    const suggestions: string[] = [];
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/v1/collection-items/suggestions')
+        suggestions.push(request.method());
+    });
+    const results = waitForApiResponse(page, 'POST', '/api/v1/collection-items/search');
+    await fillAutocomplete(await collectionPage.getSearchInput(), search);
+    expect((await results).status()).toBe(200);
+    await expectVisibleTitles(['Full match']);
+    expect(suggestions).toEqual([]);
+  });
 });
 
 test.describe('Collection — random pick', () => {
@@ -790,7 +846,7 @@ test.describe('Collection — tracking series', () => {
     await expect(page.getByTestId('new-item-finished')).toHaveCount(0);
     await collectionPage.getNewItemSaveAndCloseButton().click();
     await expectVisibleTitles([seriesTitle]);
-    await api.request('PUT', '/api/v1/collection-items/omdb/tt8200001/tracking/seasons', {
+    await seedSeriesTracking(api, 'tt8200001', {
       seasons: [{ season: 1, episodes: 3 }],
     });
     await reloadAndExpectPersistedTitle(page, seriesTitle);
@@ -1199,25 +1255,18 @@ test.describe('Collection — unified tracking gaps', () => {
     await expect(collectionPage.getListItemProgress()).toContainText('12 / 240');
   });
 
-  test('saves a library series with copy-to-tracking-as-completed checked', async ({ page }) => {
+  test('saves a library series with copy-to-tracking-as-completed checked', async ({ page, api }) => {
     const seriesTitle = 'Copy Completed Series';
+    await api.request('POST', '/api/v1/collection-items', {
+      ...buildCollectionItem(seriesTitle, 'series', 'tt8500005'),
+      listType: 'tracking',
+    });
+    await seedSeriesTracking(api, 'tt8500005', { seasons: [{ season: 1, episodes: 2 }] });
     await page.route('**/api/v1/external-metadata/search*', (route) =>
       route.fulfill({ status: 200, json: { data: buildOmdbSearchResult(seriesTitle, 'tt8500005', 'series') } })
     );
     await page.route('**/api/v1/external-metadata/items*', (route) =>
       route.fulfill({ status: 200, json: { data: buildOmdbItem(seriesTitle, 'tt8500005', 'series') } })
-    );
-    await page.route('**/api/v1/collection-items/*/*/tracking/actions/mark-completed*', (route) =>
-      route.fulfill({
-        status: 200,
-        json: {
-          data: {
-            completedEpisodes: [{ season: 1, episode: 1 }],
-            lastCompletedEpisode: { season: 1, episode: 1 },
-            item: null,
-          },
-        },
-      })
     );
     await collectionPage.getShowFunctionsButton().click();
     await collectionPage.getAddNewButton().click();
@@ -1232,13 +1281,12 @@ test.describe('Collection — unified tracking gaps', () => {
     const trackingResponsePromise = page.waitForResponse(
       (response) => response.request().method() === 'POST' && response.url().includes('/tracking')
     );
-    const completedResponsePromise = page.waitForResponse(
-      (response) => response.request().method() === 'PUT' && response.url().includes('/tracking/actions/mark-completed')
-    );
     await collectionPage.getNewItemSaveAndCloseButton().click();
     expect((await createResponsePromise).status()).toBe(200);
-    expect((await trackingResponsePromise).status()).toBe(200);
-    expect((await completedResponsePromise).status()).toBe(200);
+    const tracking = await trackingResponsePromise;
+    expect(tracking.status()).toBe(200);
+    expect(new URL(tracking.url()).searchParams.get('completeSeries')).toBe('true');
+    expect((await tracking.json()).data.item.watchedAt).toBeTruthy();
     await expect(collectionPage.getListItems().filter({ hasText: seriesTitle })).toBeVisible();
     await collectionPage.visitTracking();
     await expect(collectionPage.getListItems().filter({ hasText: seriesTitle })).toBeVisible();

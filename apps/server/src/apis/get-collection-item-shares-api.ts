@@ -1,11 +1,11 @@
 import { API_PREFIX } from '@shared/constants/api-const';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
 import { findCollectionItemShares } from '../core/database/repositories/share-repository';
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
+import { isValidCollectionIdentity } from '../core/utils/collection-item-util';
 import { findOwnedCollectionItemShareTarget } from '../core/utils/collection-item-share-target-util';
 import { parseListType } from '../core/utils/query-parse-util';
 
@@ -15,7 +15,7 @@ export const register = (app: FastifyInstance): void => {
     { preHandler: jwtGuard },
     withErrorHandler(async (request, response) => {
       const { externalIdentitySource, externalIdentityId } = request.params as Record<string, string>;
-      if (!isExternalItemIdentitySourceName(externalIdentitySource) || !externalIdentityId?.trim()) {
+      if (!isValidCollectionIdentity(externalIdentitySource, externalIdentityId)) {
         return response.code(400).send();
       }
       const query = (request.query ?? {}) as Record<string, unknown>;

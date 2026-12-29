@@ -98,6 +98,23 @@ const insertTypedItem = (usernameHash: string, imdbId: string, listType: 'up-nex
 };
 
 describe('collection-items-exists-api', () => {
+  it.each([{ ownerShareCode: ['other', 'other'] }, { listType: ['library', 'tracking'] }])(
+    'does not return the caller’s hash for an invalid scope %j',
+    async (scope) => {
+      insertUserAndItem();
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp(
+        { usernameHash: 'user', query: { externalIdentitySource: 'imdb', externalIdentityId: 'tt001', ...scope } },
+        response
+      );
+      const { register } = await import('./collection-items-exists-api');
+      register(app);
+      await handlerPromise();
+      expect(response.code).toHaveBeenCalledWith(400);
+      expect(response.send).toHaveBeenCalledWith();
+    }
+  );
+
   afterEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
@@ -133,6 +150,55 @@ describe('collection-items-exists-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({ exists: true, hash: 'hash' });
+  });
+
+  it('finds a saved provider alias even when a new IMDb ID would upgrade its canonical ID', async () => {
+    insertUser('user');
+    insertCanonicalItem('user', 'omdb', 'catalog/1', 'omdb:catalog/1');
+    getDatabase()
+      .prepare(
+        `INSERT INTO external_item_identities (username_hash, canonical_item_id, external_provider, external_item_id)
+         VALUES ('user', 'omdb:catalog/1', 'omdb', 'catalog/alias')`
+      )
+      .run();
+    const query = {
+      externalIdentitySource: 'omdb',
+      externalIdentityId: 'catalog/2',
+      externalIds: JSON.stringify([
+        { source: 'omdb', id: 'catalog/alias' },
+        { source: 'imdb', id: 'tt1234567' },
+      ]),
+    };
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user', query }, response);
+    (await import('./collection-items-exists-api')).register(app);
+    await handlerPromise();
+    expect(response.send).toHaveBeenCalledWith({ exists: true, hash: 'hash' });
+  });
+
+  it('returns the exact item hash instead of a conflicting alias hash', async () => {
+    insertUserAndItem();
+    insertItem('user', 'tt002');
+    getDatabase().prepare("UPDATE collection_items SET content_hash = 'second' WHERE external_item_id = 'tt002'").run();
+    getDatabase()
+      .prepare(
+        `INSERT INTO external_item_identities
+      (username_hash, canonical_item_id, external_provider, external_item_id)
+      VALUES ('user', 'imdb:tt001', 'imdb', 'tt002')`
+      )
+      .run();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        query: { externalIdentitySource: 'imdb', externalIdentityId: 'tt002' },
+      },
+      response
+    );
+    const { register } = await import('./collection-items-exists-api');
+    register(app);
+    await handlerPromise();
+    expect(response.send).toHaveBeenCalledWith({ exists: true, hash: 'second' });
   });
 
   it('returns true when submitted external IDs resolve to an existing canonical item', async () => {
@@ -394,11 +460,26 @@ describe('collection-items-exists-api', () => {
     expect(response.code).toHaveBeenCalledWith(400);
   });
 
-  it('returns 400 when identity is empty', async () => {
+  it.each([
+    { externalIdentitySource: 'isbn', externalIdentityId: '9780306406156' },
+    { externalIdentitySource: 'openlibrary', externalIdentityId: 'OL123' },
+    {
+      externalIdentitySource: 'openlibrary',
+      externalIdentityId: 'OL123',
+      externalIds: JSON.stringify([{ source: 'isbn', id: '9780306406157' }]),
+    },
+    { externalIdentityId: 'tt001', externalIds: JSON.stringify([{ source: 'isbn', id: '9780306406156' }]) },
+    { externalIdentityId: 'tt001', externalIds: '[' },
+    { externalIdentityId: 'tt001', externalIds: 'null' },
+    { externalIdentityId: 'tt001', externalIds: ['[]', '[]'] },
+    { externalIdentityId: '  ' },
+    { externalIdentityId: 'x'.repeat(513) },
+    { externalIdentityId: 'tt001', externalIds: JSON.stringify([{ source: 'omdb', id: 'x'.repeat(513) }]) },
+  ])('returns 400 for an invalid or oversized identity (case %$)', async (identity) => {
     const response = mockResponse();
-    const request: any = {
+    const request = {
       usernameHash: 'user',
-      query: { externalIdentitySource: 'imdb', externalIdentityId: '  ' },
+      query: { externalIdentitySource: 'imdb', ...identity },
     };
     const { app, handlerPromise } = buildApp(request, response);
 

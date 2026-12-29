@@ -107,13 +107,15 @@ describe('mark-all-series-uncompleted-api', () => {
     ).toEqual([{ tag: '#completed' }, { tag: '#series' }]);
   });
 
-  it('returns 0 when matching tracking items already have no watched state', async () => {
+  it('cancels pending completion without counting already empty trackers as changed', async () => {
     insertUser('user');
     insertItem('tt-1', ['#series'], 'library', 'user');
     const trackerItemId = insertItem('tt-1', ['#series'], 'tracking', 'user');
     getDatabase()
       .prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, ?, ?)')
       .run(trackerItemId, 1, 2);
+    const progress = getDatabase().prepare('SELECT progress_revision FROM collection_items WHERE id = ?').pluck();
+    const before = progress.get(trackerItemId) as number;
 
     const response = mockResponse();
     const request: any = { usernameHash: 'user' };
@@ -124,7 +126,10 @@ describe('mark-all-series-uncompleted-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({ changedCount: 0 });
-    expect(getDatabase().prepare('SELECT 1 FROM collection_items WHERE id = ?').get(trackerItemId)).toEqual({ 1: 1 });
+    expect(progress.get(trackerItemId)).toBe(before + 1);
+    expect(
+      getDatabase().prepare('SELECT episodes FROM series_tracking_seasons WHERE item_id = ?').pluck().get(trackerItemId)
+    ).toBe(2);
   });
 
   it('clears completed tracker state without watched episodes', async () => {
@@ -214,7 +219,7 @@ describe('mark-all-series-uncompleted-api', () => {
     ).toEqual([{ tag: '#completed' }, { tag: '#series' }]);
   });
 
-  it('uncompletes only selected shared series and leaves sibling tracking progress untouched', async () => {
+  it('clears only selected shared series progress before yielding after authorization', async () => {
     insertUser('user');
     insertUser('owner');
     const selectedItemId = insertItem('tt-selected', [], 'library', 'owner');
@@ -248,12 +253,13 @@ describe('mark-all-series-uncompleted-api', () => {
     const { register } = await import('./mark-all-series-uncompleted-api');
     register(app);
 
-    await handlerPromise();
-
+    const pending = handlerPromise();
+    const rows = getDatabase()
+      .prepare('SELECT item_id, completed_at FROM collection_item_tracker_state ORDER BY item_id')
+      .all();
+    await pending;
     expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
-    expect(
-      getDatabase().prepare('SELECT item_id, completed_at FROM collection_item_tracker_state ORDER BY item_id').all()
-    ).toEqual([
+    expect(rows).toEqual([
       { item_id: selectedTrackerId, completed_at: null },
       { item_id: hiddenTrackerId, completed_at: '2026-01-01 00:00:00' },
     ]);
@@ -266,18 +272,21 @@ describe('mark-all-series-uncompleted-api', () => {
     ]);
   });
 
-  it('returns 404 when the shared library owner is missing', async () => {
+  it.each([
+    ['missing-owner-code', 404],
+    [['other', 'other'], 400],
+  ] as const)('rejects invalid library owner %j', async (ownerShareCode, status) => {
     insertUser('user');
 
     const response = mockResponse();
-    const request: any = { usernameHash: 'user', query: { ownerShareCode: 'missing-owner-code' } };
+    const request = { usernameHash: 'user', query: { ownerShareCode } };
     const { app, handlerPromise } = buildApp(request, response);
 
     const { register } = await import('./mark-all-series-uncompleted-api');
     register(app);
 
     await handlerPromise();
-    expect(response.code).toHaveBeenCalledWith(404);
+    expect(response.code).toHaveBeenCalledWith(status);
     expect(response.send).toHaveBeenCalledWith();
   });
 

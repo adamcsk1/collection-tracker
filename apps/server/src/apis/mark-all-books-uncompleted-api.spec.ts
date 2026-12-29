@@ -44,6 +44,19 @@ const insertBookItem = (bookId: string, tags: string[] = [], listType = 'books',
 };
 
 describe('mark-all-books-uncompleted-api', () => {
+  it('rejects repeated owner codes instead of clearing the caller’s books', async () => {
+    insertUser();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', query: { ownerShareCode: ['other', 'other'] } },
+      response
+    );
+    const { register } = await import('./mark-all-books-uncompleted-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+  });
+
   afterEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
@@ -131,7 +144,7 @@ describe('mark-all-books-uncompleted-api', () => {
     expect(ownState.completed_at).not.toBeNull();
   });
 
-  it('uncompletes only explicitly selected shared books', async () => {
+  it('undoes completion only for selected shared books before yielding after authorization', async () => {
     insertUser('user');
     insertUser('owner');
     const selectedItemId = insertBookItem('9780132350884', [], 'books', 'owner');
@@ -156,12 +169,13 @@ describe('mark-all-books-uncompleted-api', () => {
     const { register } = await import('./mark-all-books-uncompleted-api');
     register(app);
 
-    await handlerPromise();
-
+    const pending = handlerPromise();
+    const rows = getDatabase()
+      .prepare('SELECT item_id, completed_at FROM collection_item_tracker_state ORDER BY item_id')
+      .all();
+    await pending;
     expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
-    expect(
-      getDatabase().prepare('SELECT item_id, completed_at FROM collection_item_tracker_state ORDER BY item_id').all()
-    ).toEqual([
+    expect(rows).toEqual([
       { item_id: selectedTrackerId, completed_at: null },
       { item_id: hiddenTrackerId, completed_at: expect.any(String) },
     ]);

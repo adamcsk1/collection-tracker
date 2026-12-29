@@ -1,11 +1,31 @@
+import { NORMALIZED_PROVIDER_MAX_ID_LENGTH } from '@node/constants/normalized-http-provider-const';
+import { isSafePathParameter } from '@node/utils/path-parameter-util';
 import {
   isExternalItemIdentitySourceName,
   isExternalMetadataProviderName,
 } from '@shared/utils/external-metadata-provider-util';
 import { CollectionItemChangeApiModel } from '@shared/models/api-model';
+import type { ExternalItemIdentityModel } from '@shared/models/external-metadata-provider-model';
 import { hashText } from '../crypto';
+import { isCollectionItemOverLimit } from './collection-limits-util';
 import { normalizeIsbn13 } from './isbn-util';
 import { normalizeBookId, normalizeMusicId } from '@shared/utils/discovery-identity-util';
+
+export const isValidCollectionIdentity = (source: string, id: unknown): boolean => {
+  if (
+    !isExternalItemIdentitySourceName(source) ||
+    typeof id !== 'string' ||
+    id.length > NORMALIZED_PROVIDER_MAX_ID_LENGTH ||
+    !isSafePathParameter(id)
+  ) {
+    return false;
+  }
+  if (source === 'isbn') return normalizeIsbn13(id) !== null;
+  if (source === 'openlibrary') return normalizeBookId(id) !== null;
+  if (source === 'imdb' || source === 'musicbrainz')
+    return id.trim().toLowerCase().length <= NORMALIZED_PROVIDER_MAX_ID_LENGTH;
+  return true;
+};
 
 const normalizeYear = (year: number | string | null): string | null => {
   if (typeof year === 'number') return Number.isInteger(year) ? `${year}` : `${year}`.replace(/^(\d{4})\.0$/, '$1');
@@ -17,7 +37,6 @@ export const normalizeItem = (item: CollectionItemChangeApiModel): CollectionIte
   const year = item?.year;
   const progressCurrent = item?.progressCurrent;
   const progressTotal = item?.progressTotal;
-  const rawTags = Array.isArray(item?.tags) ? item.tags.map((tag) => `${tag}`.trim()).filter(Boolean) : [];
   const contentType = item?.contentType;
   const favorite = item?.favorite;
   if (
@@ -42,7 +61,10 @@ export const normalizeItem = (item: CollectionItemChangeApiModel): CollectionIte
       item.plannedYear !== null &&
       (!Number.isInteger(item.plannedYear) || item.plannedYear < 1000 || item.plannedYear > 9999)) ||
     !Array.isArray(item?.genre) ||
+    !item.genre.every((genre) => typeof genre === 'string') ||
     !Array.isArray(item?.tags) ||
+    !item.tags.every((tag) => typeof tag === 'string') ||
+    isCollectionItemOverLimit(item) ||
     (typeof year !== 'number' && typeof year !== 'string' && year !== null) ||
     (typeof userRate !== 'number' && userRate !== null) ||
     (typeof userRate === 'number' &&
@@ -67,16 +89,17 @@ export const normalizeItem = (item: CollectionItemChangeApiModel): CollectionIte
   if (contentType !== 'book' && externalProvider === 'openlibrary') return;
   if (contentType === 'album' && externalProvider !== 'musicbrainz') return;
   if (contentType !== 'album' && externalProvider === 'musicbrainz') return;
-  const externalIds = [
-    ...(item.externalIds ?? []).flatMap((externalId) => {
-      const source = externalId.source.trim().toLowerCase();
-      let id = externalId.id.trim();
-      if (source === 'isbn') id = normalizeIsbn13(externalId.id) ?? '';
-      else if (source === 'musicbrainz') id = normalizeMusicId(externalId.id) ?? '';
-      else if (source === 'openlibrary') id = normalizeBookId(externalId.id) ?? '';
-      return source && id && isExternalItemIdentitySourceName(source) ? [{ source, id }] : [];
-    }),
-  ];
+  const externalIds: ExternalItemIdentityModel[] = [];
+  for (const externalId of item.externalIds ?? []) {
+    const source = externalId.source.trim().toLowerCase();
+    if (!isExternalItemIdentitySourceName(source)) return;
+    let id: string | null = externalId.id.trim();
+    if (source === 'isbn') id = normalizeIsbn13(id);
+    else if (source === 'musicbrainz') id = normalizeMusicId(id);
+    else if (source === 'openlibrary') id = normalizeBookId(id);
+    if (!id) return;
+    externalIds.push({ source, id });
+  }
   const imdbId = contentType === 'book' || contentType === 'album' ? undefined : item.IMDbId?.trim() || undefined;
   if (imdbId && !externalIds.some((externalId) => externalId.source === 'imdb' && externalId.id === imdbId)) {
     externalIds.push({ source: 'imdb', id: imdbId });
@@ -101,12 +124,12 @@ export const normalizeItem = (item: CollectionItemChangeApiModel): CollectionIte
   const normalized: CollectionItemChangeApiModel = {
     image: item.image.trim(),
     title: item.title.trim(),
-    genre: item.genre.map((genre) => `${genre}`.trim()).filter(Boolean),
+    genre: item.genre.map((genre) => genre.trim()).filter(Boolean),
     IMDbId: imdbId,
     externalProvider,
     externalItemId,
     externalIds: externalIds.length > 0 ? externalIds : undefined,
-    tags: rawTags,
+    tags: item.tags.map((tag) => tag.trim()).filter(Boolean),
     year: normalizeYear(year),
     ...(item.plannedYear === undefined ? {} : { plannedYear: item.plannedYear }),
     rate: item.rate.trim(),
@@ -121,7 +144,12 @@ export const normalizeItem = (item: CollectionItemChangeApiModel): CollectionIte
     progressTotal: progressTotal === undefined ? undefined : progressTotal,
   };
 
-  if (!normalized.title || !normalized.externalProvider || !normalized.externalItemId) return;
+  if (
+    !normalized.title ||
+    !isSafePathParameter(externalItemId) ||
+    externalIds.some(({ id }) => !isSafePathParameter(id))
+  )
+    return;
   return normalized;
 };
 

@@ -130,21 +130,21 @@ Allowed content types depend on the replaced slot:
 
 Field and collection limits:
 
-| Value                              |             Limit |
-| ---------------------------------- | ----------------: |
-| Search results                     |                20 |
-| External IDs per item              |                20 |
-| Genres per item                    |               100 |
-| Ratings per item                   |                20 |
-| Provider and external identity IDs |    512 characters |
-| Title                              |  1,024 characters |
-| Year                               |     64 characters |
-| Poster URL                         |  8,192 characters |
-| Plot                               | 65,536 characters |
-| Actors                             | 16,384 characters |
-| Individual genre                   |    256 characters |
-| Rating source or value             |    256 characters |
-| Episode title                      |  1,024 characters |
+| Value                              |                     Limit |
+| ---------------------------------- | ------------------------: |
+| Search results                     |                        20 |
+| External IDs per item              |                        20 |
+| Genres per item                    |                       100 |
+| Ratings per item                   |                        20 |
+| Provider and external identity IDs |     512 UTF-16 code units |
+| Title                              |          1,024 characters |
+| Year                               |             64 characters |
+| Poster URL                         |          8,192 characters |
+| Plot                               |         65,536 characters |
+| Actors                             |         16,384 characters |
+| Individual genre                   |            256 characters |
+| Rating source or value             |            256 characters |
+| Episode title                      | 1,024 Unicode code points |
 
 ## OMDb Replacement Operations
 
@@ -179,6 +179,10 @@ Response:
 ```
 
 `titles` is optional. Season numbers must be unique. Use at most 50 seasons and 100 episodes per season.
+If you cannot return all seasons and episodes, return an error or set the optional boolean `data.partial` to
+`true` alongside `data.seasons`. Omit it or use `false` only for complete results. Tracker can use partial data
+for initial setup. An explicit refresh rejects partial or empty results, missing saved seasons and reduced episode
+counts without changing the saved tracker.
 
 ## Operational Behavior
 

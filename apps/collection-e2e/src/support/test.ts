@@ -4,6 +4,25 @@ import { COLLECTION_LIST_TYPES, DEFAULT_USER_SETTINGS } from './test-const';
 
 export type { ApiClient } from './api-model';
 
+export const waitForApiResponse = (page: Page, method: string, pathname: string) =>
+  page.waitForResponse(
+    (response) => response.request().method() === method && new URL(response.url()).pathname === pathname
+  );
+
+export const seedSeriesTracking = async (
+  api: ApiClient,
+  imdbId: string,
+  change:
+    | { seasons: { season: number; episodes: number; titles?: string[] }[] }
+    | { completedEpisodes: { season: number; episode: number }[] }
+) => {
+  const field = 'seasons' in change ? 'seasons' : 'completed-episodes';
+  const path = `/api/v1/collection-items/omdb/${encodeURIComponent(imdbId)}/tracking/${field}`;
+  const baseline = await api.request('GET', path);
+  const { data } = await baseline.json();
+  return api.request('PUT', path, { ...change, hash: data.item.hash });
+};
+
 let requestIpSuffix = 0;
 
 const resetPermissionStorage = (): void => {

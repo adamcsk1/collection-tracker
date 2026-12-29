@@ -3,6 +3,7 @@ import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadat
 import { TrackingSeasonsApiResponseModel } from '@shared/models/api-model';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
+import { toApiItem } from '../core/database/repositories/collection/collection-mapper';
 import { findTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
@@ -30,7 +31,7 @@ export const register = (app: FastifyInstance): void => {
       target.item.external_provider,
       target.item.external_item_id ?? externalIdentityId
     );
-    const result: TrackingSeasonsApiResponseModel = { seasons };
+    const result: TrackingSeasonsApiResponseModel = { seasons, item: toApiItem(db, target.item, request.usernameHash) };
     response.send(result);
   });
 

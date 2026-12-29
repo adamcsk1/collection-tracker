@@ -4,10 +4,12 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   canAccessShare,
   findAccessibleShareItemIds,
+  findSelectedItemShares,
   findSharesForUser,
   hasUserShareRelationship,
   deleteShare,
   replaceCollectionItemSelections,
+  restoreSelectedItemShares,
   upsertShare,
 } from './share-repository';
 import type { CollectionItemRow } from './collection/collection-model';
@@ -143,7 +145,108 @@ describe('share-repository', () => {
     expect(db.prepare('SELECT * FROM user_shares').all()).toHaveLength(1);
   });
 
-  it('promotes selected scope to all and removes redundant selections', () => {
+  it('restores selected grants only for the same owner, list, media type and provider identity after replacement', () => {
+    const db = getDatabase();
+    for (const username of ['owner', 'viewer', 'other']) insertUser(username);
+    insertShare(db, 'owner', 'viewer', []);
+    const insert = db.prepare(
+      `INSERT INTO collection_items
+       (username_hash, external_provider, external_item_id, list_type, content_type, title, title_lower, year, description, image, content_hash)
+       VALUES (?, ?, ?, ?, ?, 'Title', 'title', '', '', '', 'hash') RETURNING *`
+    );
+    const permissions = { canRead: true, canCreate: true, canUpdate: true, canDelete: false };
+    for (const identity of [
+      'first',
+      'second',
+      'moved',
+      'changed',
+      'removed',
+      'different-provider',
+      'different-owner',
+    ]) {
+      const item = insert.get('owner', 'omdb', identity, 'library', 'movie') as CollectionItemRow;
+      replaceCollectionItemSelections(db, 'owner', item, [{ sharedWithUsernameHash: 'viewer', permissions }]);
+    }
+    const removedSeries = insert.get('owner', 'omdb', 'series', 'library', 'series') as CollectionItemRow;
+    replaceCollectionItemSelections(db, 'owner', removedSeries, [{ sharedWithUsernameHash: 'viewer', permissions }]);
+    db.prepare(
+      `INSERT INTO collection_owner_defaults (username_hash, list_type, content_type, owner_username_hash)
+       VALUES ('viewer', 'library', 'movie', 'owner'), ('viewer', 'library', 'series', 'owner')`
+    ).run();
+
+    const shares = findSelectedItemShares(db, 'owner');
+    db.prepare('DELETE FROM collection_items WHERE username_hash = ?').run('owner');
+    expect(db.prepare('SELECT * FROM collection_owner_defaults').all()).toEqual([]);
+    insert.run('owner', 'omdb', 'second', 'library', 'movie');
+    insert.run('owner', 'omdb', 'first', 'library', 'movie');
+    insert.run('owner', 'omdb', 'moved', 'tracking', 'movie');
+    insert.run('owner', 'omdb', 'changed', 'library', 'series');
+    insert.run('owner', 'imdb', 'different-provider', 'library', 'movie');
+    insert.run('other', 'omdb', 'different-owner', 'library', 'movie');
+    restoreSelectedItemShares(db, 'owner', shares);
+
+    expect(
+      db
+        .prepare(
+          `SELECT external_item_id FROM user_share_item_selections
+                  JOIN collection_items ON id = collection_item_id ORDER BY external_item_id`
+        )
+        .pluck()
+        .all()
+    ).toEqual(['first', 'second']);
+    expect(findSharesForUser(db, 'viewer')[0].grants).toEqual([
+      { listType: 'library', contentType: 'movie', readMode: 'selected', ...permissions },
+    ]);
+    expect(db.prepare('SELECT content_type FROM collection_owner_defaults').all()).toEqual([{ content_type: 'movie' }]);
+  });
+
+  it('cleans stale defaults only for the imported owner when no selections remain', () => {
+    const db = getDatabase();
+    for (const username of ['owner', 'viewer', 'other']) insertUser(username);
+    db.prepare(
+      `INSERT INTO collection_owner_defaults (username_hash, list_type, content_type, owner_username_hash)
+       VALUES ('viewer', 'library', 'movie', 'owner'), ('viewer', 'library', 'series', 'other')`
+    ).run();
+    restoreSelectedItemShares(db, 'owner', []);
+    expect(db.prepare('SELECT owner_username_hash FROM collection_owner_defaults').pluck().all()).toEqual(['other']);
+  });
+
+  it.each(['delete', 'move', 'change type'])(
+    'prunes a default only after the final selected item is lost: %s',
+    (action) => {
+      const db = getDatabase();
+      insertUser('owner');
+      insertUser('viewer');
+      insertShare(db, 'owner', 'viewer', []);
+      for (const identity of ['first', 'second']) {
+        const item = db
+          .prepare(
+            `INSERT INTO collection_items
+         (username_hash, external_provider, external_item_id, title, title_lower, year, description, image, content_hash)
+         VALUES ('owner', 'omdb', ?, 'Title', 'title', '', '', '', 'hash') RETURNING *`
+          )
+          .get(identity) as CollectionItemRow;
+        replaceCollectionItemSelections(db, 'owner', item, [
+          {
+            sharedWithUsernameHash: 'viewer',
+            permissions: { canRead: true, canCreate: true, canUpdate: false, canDelete: false },
+          },
+        ]);
+      }
+      db.prepare(
+        `INSERT INTO collection_owner_defaults (username_hash, list_type, content_type, owner_username_hash)
+      VALUES ('viewer', 'library', 'movie', 'owner')`
+      ).run();
+      db.prepare("DELETE FROM collection_items WHERE external_item_id = 'first'").run();
+      expect(db.prepare('SELECT * FROM collection_owner_defaults').all()).toHaveLength(1);
+      if (action === 'delete') db.prepare('DELETE FROM collection_items').run();
+      else if (action === 'move') db.prepare("UPDATE collection_items SET list_type = 'tracking'").run();
+      else db.prepare("UPDATE collection_items SET content_type = 'series'").run();
+      expect(db.prepare('SELECT * FROM collection_owner_defaults').all()).toEqual([]);
+    }
+  );
+
+  it('promotes selected scope to all and removes redundant selections without losing the default', () => {
     const db = getDatabase();
     insertUser('owner');
     insertUser('viewer');
@@ -158,16 +261,20 @@ describe('share-repository', () => {
     replaceCollectionItemSelections(db, 'owner', item, [
       {
         sharedWithUsernameHash: 'viewer',
-        permissions: { canRead: true, canCreate: false, canUpdate: true, canDelete: false },
+        permissions: { canRead: true, canCreate: true, canUpdate: true, canDelete: false },
       },
     ]);
+    db.prepare(
+      `INSERT INTO collection_owner_defaults (username_hash, list_type, content_type, owner_username_hash)
+      VALUES ('viewer', 'library', 'movie', 'owner')`
+    ).run();
 
     insertShare(db, 'owner', 'viewer', [
       {
         listType: 'library',
         contentType: 'movie',
         canRead: true,
-        canCreate: false,
+        canCreate: true,
         canUpdate: true,
         canDelete: false,
         readMode: 'all',
@@ -176,6 +283,7 @@ describe('share-repository', () => {
 
     expect(db.prepare('SELECT scope_mode FROM user_share_grants').all()).toEqual([{ scope_mode: 'all' }]);
     expect(db.prepare('SELECT * FROM user_share_item_selections').all()).toEqual([]);
+    expect(db.prepare('SELECT * FROM collection_owner_defaults').all()).toHaveLength(1);
   });
 
   it('reconciles grants by exact physical scope without erasing preserved selections', () => {

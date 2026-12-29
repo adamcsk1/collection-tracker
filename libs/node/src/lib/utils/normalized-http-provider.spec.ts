@@ -154,13 +154,45 @@ describe('normalized HTTP external metadata provider', () => {
     }) as ExternalMetadataSeasonProvider;
 
     await expect(provider.getItemByImdbId?.('tt0133093')).resolves.toEqual({ ...item, provider: 'omdb' });
-    await expect(provider.getSeriesSeasons('tt0133093')).resolves.toEqual([
-      { season: 1, episodes: 2, titles: ['Pilot', 'Second'] },
-    ]);
+    await expect(provider.getSeriesSeasons('tt0133093')).resolves.toEqual({
+      seasons: [{ season: 1, episodes: 2, titles: ['Pilot', 'Second'] }],
+    });
     expect(fetchMock.mock.calls.map(([url]) => url.toString())).toEqual([
       'https://metadata.test/v1/items/by-imdb/tt0133093',
       'https://metadata.test/v1/items/tt0133093/seasons',
     ]);
+  });
+
+  it('counts episode titles in Unicode code points just like manual season edits', async () => {
+    const seasons = [{ season: 1, episodes: 1, titles: ['📺'.repeat(1024)] }];
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ seasons }))
+        .mockResolvedValueOnce(jsonResponse({ seasons: [{ season: 1, episodes: 1, titles: ['📺'.repeat(1025)] }] }))
+    );
+    const provider = createNormalizedHttpExternalMetadataProvider('omdb', {
+      baseUrl: 'https://metadata.test/v1/',
+    }) as ExternalMetadataSeasonProvider;
+    await expect(provider.getSeriesSeasons('tt0133093')).resolves.toEqual({ seasons });
+    await expect(provider.getSeriesSeasons('tt0133093')).rejects.toThrow('invalid episode titles');
+  });
+
+  it('forwards partial season results and rejects invalid completeness flags', async () => {
+    const seasons = [{ season: 1, episodes: 2 }];
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ seasons, partial: true }))
+        .mockResolvedValueOnce(jsonResponse({ seasons, partial: 'false' }))
+    );
+    const provider = createNormalizedHttpExternalMetadataProvider('omdb', {
+      baseUrl: 'https://metadata.test/v1/',
+    }) as ExternalMetadataSeasonProvider;
+    await expect(provider.getSeriesSeasons('tt0133093')).resolves.toEqual({ seasons, partial: true });
+    await expect(provider.getSeriesSeasons('tt0133093')).rejects.toThrow('invalid season metadata');
   });
 
   it('does not advertise OMDb-only capabilities for other replacements', () => {

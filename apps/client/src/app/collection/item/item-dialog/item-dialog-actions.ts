@@ -48,7 +48,7 @@ export class ItemDialogActions {
     ) {
       actions.push({ id: 'item-dialog-move-tracking', label: translations.moveToTracking(), icon: 'playlist_add' });
     }
-    if (this.permissionUpdate() && this.tracking() && this.series()) {
+    if (this.permissionUpdate() && this.tracking() && this.series() && !this.seasonsLoading()) {
       actions.push({
         id: 'item-dialog-manage-series-metadata',
         label: translations.manageSeriesMetadata(),
@@ -70,6 +70,7 @@ export class ItemDialogActions {
   public readonly upNext = input.required<boolean>();
   public readonly movie = input.required<boolean>();
   public readonly series = input.required<boolean>();
+  public readonly seasonsLoading = input.required<boolean>();
   public readonly book = input(false);
   public readonly album = input(false);
   public readonly finished = input.required<boolean>();

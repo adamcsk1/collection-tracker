@@ -16,6 +16,8 @@ This directory contains the maintained project documentation. The root [`README.
 ## Development
 
 - [Development workflow](./development.md)
+- [Keep MCP tools and contract tests in sync with every REST API change](./mcp.md#keeping-mcp-in-sync-with-the-rest-api).
+  Run `npm run nx -- run mcp:test` before merging.
 
 ## Applications
 
@@ -23,6 +25,10 @@ This directory contains the maintained project documentation. The root [`README.
 - [Health](./health.md)
 - [Login](./login.md)
 - [Server](./server.md)
+- [Collection search: GET and JSON POST with interchangeable cursors](./server.md#collection-search)
+- [Duplicate checks: GET and JSON POST identity lookups](./server.md#duplicate-checks)
+- [Tracking deletes and source permissions](./server.md#tags-and-tracking)
+- [MCP server: stdio setup, authentication, and tools](./mcp.md) and [write compatibility](./mcp.md#write-compatibility)
 - [Metadata provider](./metadata-provider.md)
 - [Server API reference](../apps/server/public/server-api.yaml)
 - [Development proxy](./dev-proxy.md)

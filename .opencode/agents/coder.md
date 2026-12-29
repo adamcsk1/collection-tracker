@@ -23,6 +23,7 @@ You are the primary coding agent for the Collection Tracker — a self-hosted me
 ```
 apps/client/        Main Angular collection UI
 apps/server/        Fastify REST API
+apps/mcp/           Local stdio MCP server generated from the REST contract
 apps/metadata-provider/  OMDb, Open Library, MusicBrainz, and replacement adapters
 apps/login/         Angular auth UI (sign-in / sign-up)
 apps/health/        Angular server health dashboard
@@ -84,6 +85,8 @@ Within the same project → relative paths are fine at any depth.
 ### Server
 
 - All API handlers live in `apps/server/src/apis/`
+- For every REST change, follow [REST API and MCP parity](../project-instructions.md#rest-api-and-mcp-parity).
+  Update OpenAPI, MCP handling, real stdio tests, and docs together. Treat `operationId` renames as breaking changes.
 - Persistence via SQLite repositories in `apps/server/src/core/database/repositories/`; handlers should not perform direct SQL unless an existing nearby pattern requires it
 - Schema changes go through `apps/server/src/core/database/migrations.ts` and SQL files under `apps/server/src/migrations/`
 - Validate input at the boundary; trust internal calls
@@ -101,6 +104,8 @@ Within the same project → relative paths are fine at any depth.
 ```bash
 npm start                          # Start all services (dev)
 npm run build                      # Production build
+npm run build:mcp                  # Build the standalone stdio server
+npm run nx -- run mcp:test         # Required for REST API and MCP changes
 npm run lint:check                 # ESLint check (includes CSS)
 npm run lint                       # ESLint autofix
 npm run typecheck                  # tsc --noEmit across all projects

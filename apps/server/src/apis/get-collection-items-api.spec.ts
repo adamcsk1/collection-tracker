@@ -156,7 +156,7 @@ describe('get-collection-items-api', () => {
     { orderBy: 'rating' },
     { orderDirection: 'sideways' },
     { cursor: '' },
-    { cursor: 'x'.repeat(4097) },
+    { cursor: 'x'.repeat(9217) },
   ])('returns 400 for malformed known filter %j', async (query) => {
     const response = mockResponse();
     const { app, handlerPromise } = buildApp({ usernameHash: 'user', query } as any, response);
@@ -169,6 +169,20 @@ describe('get-collection-items-api', () => {
     expect(response.code).toHaveBeenCalledWith(400);
     expect(response.send).toHaveBeenCalledWith();
     expect(prepareSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ tags: '#red,blue', listFormat: 'repeated' }, 'Alpha'],
+    [{ tags: '#red,blue' }, 'Beta'],
+  ] as const)('distinguishes literal and legacy comma delimiters in %j', async (query, title) => {
+    insertUserAndItems();
+    insertTag('tt001', '#red,blue');
+    insertTag('tt002', '#red');
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user', query }, response);
+    (await import('./get-collection-items-api')).register(app);
+    await handlerPromise();
+    expect(response.send.mock.calls[0][0].data).toMatchObject([{ title }]);
   });
 
   it('accepts tag and genre filters at their limits', async () => {
@@ -195,6 +209,7 @@ describe('get-collection-items-api', () => {
   });
 
   it.each([
+    { listFormat: 'repeated', tags: Array(MAX_COLLECTION_FILTER_TAGS + 1).fill('red,blue') },
     {
       tags: Array(MAX_COLLECTION_FILTER_TAGS + 1)
         .fill('tag')
@@ -290,6 +305,29 @@ describe('get-collection-items-api', () => {
         page: { limit: 1, hasMore: true, nextCursor: expect.any(String) },
       })
     );
+  });
+
+  it('continues a JSON search with the same literal filters and order over GET', async () => {
+    insertUserAndItems();
+    insertTag('tt001', '#red,blue');
+    insertTag('tt002', '#red,blue');
+    const body = { tags: ['#red,blue'], orderBy: 'alphabet', orderDirection: 'asc', limit: 1 };
+    const first = mockResponse();
+    const post = buildApp({ usernameHash: 'user', body }, first);
+    (await import('./collection-items-search-api')).register(post.app);
+    await post.handlerPromise();
+    expect(first.send.mock.calls[0][0].data).toMatchObject([{ title: 'Alpha' }]);
+
+    const cursor = first.send.mock.calls[0][0].page.nextCursor;
+    const query = { ...body, listFormat: 'repeated', tags: '#red,blue', limit: '1', cursor };
+    const second = mockResponse();
+    const get = buildApp({ usernameHash: 'user', query }, second);
+    (await import('./get-collection-items-api')).register(get.app);
+    await get.handlerPromise();
+    expect(second.send).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ title: 'Beta' })],
+      page: { limit: 1, hasMore: false, nextCursor: null },
+    });
   });
 
   it('returns 400 for malformed and filter-mismatched cursors', async () => {

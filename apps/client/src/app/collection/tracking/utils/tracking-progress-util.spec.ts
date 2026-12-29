@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { formatTrackingEpisode, isTrackingCompleted } from './tracking-progress-util';
+import { episodesInSeasons, formatTrackingEpisode, isTrackingCompleted } from './tracking-progress-util';
 
 describe('tracking progress util', () => {
+  it('keeps only completed episodes within the saved seasons', () => {
+    const episodes = [
+      { season: 1, episode: 2 },
+      { season: 2, episode: 1 },
+      { season: 2, episode: 2 },
+    ];
+    expect(episodesInSeasons(episodes, [{ season: 2, episodes: 1 }])).toEqual([{ season: 2, episode: 1 }]);
+    expect(episodesInSeasons(episodes, [])).toEqual([]);
+  });
+
   it('formats a watched episode', () => {
     expect(formatTrackingEpisode({ season: 1, episode: 2 })).toBe('S01E02');
   });

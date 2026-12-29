@@ -94,6 +94,11 @@ export interface BackgroundImagesApiResponseModel {
   images: string[];
 }
 
+export interface CollectionStatisticsFiltersApiModel {
+  type?: CollectionItemTypeFilter;
+  exactTags?: boolean;
+}
+
 export interface CommonCollectionStatisticsChartsApiModel {
   tagCounts: Array<{ tag: string; count: number }>;
   genreCounts: Array<{ genre: string; count: number }>;

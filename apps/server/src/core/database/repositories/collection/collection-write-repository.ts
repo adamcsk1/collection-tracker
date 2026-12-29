@@ -6,22 +6,29 @@ import {
 import { ExternalItemIdentityModel } from '@shared/models/external-metadata-provider-model';
 import { toCollectionItemChange } from '@shared/utils/collection-item-change-util';
 import Database from 'better-sqlite3';
-import { getItemHash } from '../../../utils/collection-item-util';
+import { getItemHash, normalizeItem } from '../../../utils/collection-item-util';
+import { isCollectionItemOverLimit } from '../../../utils/collection-limits-util';
 import {
   deleteExternalItemIdentitiesForCanonicalItemId,
+  inferCanonicalItemId,
+  normalizeExternalIdentities,
   resolveCanonicalItemId,
+  resolveCanonicalItemIds,
   upsertExternalItemIdentities,
 } from '../external-item-identity-repository';
 import { findTrackingSeasons, findTrackingSeasonsByExternalId } from '../tracking-season-repository';
 import { findCompletedEpisodes, findCompletedEpisodesByExternalId } from '../series-completed-episodes-repository';
-import { toApiItem } from './collection-mapper';
+import { canAccessShare } from '../share-repository';
+import { getApiItemHash, toApiItem } from './collection-mapper';
 import { normalizeListType } from './collection-query';
 import {
+  findCollectionItemByCanonicalItemId,
   findCollectionItemByExternalId,
   findCollectionItemByExternalIdOrCanonicalItemId,
   findCollectionItemByImdbId,
+  hasConflictingCanonicalItems,
 } from './collection-read-repository';
-import { CollectionItemRow } from './collection-model';
+import { CollectionItemInsertOptions, CollectionItemRow } from './collection-model';
 
 const isCompleteProgress = (progressCurrent: number | null | undefined, progressTotal: number | null | undefined) =>
   typeof progressCurrent === 'number' &&
@@ -82,17 +89,13 @@ export const insertCollectionItem = (
   hash: string,
   item: CollectionItemChangeApiModel,
   listType: CollectionListTypeModel = 'library',
-  watchedAt?: string | null,
-  canonicalItemIdOverride?: string,
-  progressCurrent?: number | null,
-  progressTotal?: number | null,
-  markCompleted = false
+  options: CollectionItemInsertOptions = {}
 ): CollectionItemApiModel => {
   const normalizedListType = normalizeListType(listType);
   return db.transaction(() => {
     const externalIdentities = getExternalIdentities(item);
     const canonicalItemId =
-      canonicalItemIdOverride ??
+      options.canonicalItemId ??
       resolveCanonicalItemId(db, usernameHash, item.externalProvider, item.externalItemId, externalIdentities);
     const result = db
       .prepare(
@@ -124,16 +127,18 @@ export const insertCollectionItem = (
     }
     replaceExternalRatings(db, itemId, item);
     if (normalizedListType === 'tracking') {
+      const { progressCurrent, progressTotal } = item;
+      // Imports supply null for deliberately unfinished items, even at full progress.
       const autoComplete =
-        (markCompleted ||
+        options.watchedAt === undefined &&
+        (options.markCompleted ||
           item.contentType === 'movie' ||
           ((item.contentType === 'book' || item.contentType === 'album') &&
-            isCompleteProgress(progressCurrent, progressTotal))) &&
-        !watchedAt;
+            isCompleteProgress(progressCurrent, progressTotal)));
       db.prepare(
         `INSERT INTO collection_item_tracker_state (item_id, completed_at, progress_current, progress_total)
          VALUES (?, CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE ? END, ?, ?)`
-      ).run(itemId, autoComplete ? 1 : 0, watchedAt ?? null, progressCurrent ?? null, progressTotal ?? null);
+      ).run(itemId, autoComplete ? 1 : 0, options.watchedAt ?? null, progressCurrent ?? null, progressTotal ?? null);
     }
     upsertExternalItemIdentities(
       db,
@@ -141,13 +146,15 @@ export const insertCollectionItem = (
       canonicalItemId,
       item.externalProvider,
       item.externalItemId,
-      externalIdentities
+      externalIdentities,
+      itemId
     );
     replaceItemRelations(db, itemId, item);
 
     return toApiItem(
       db,
-      findCollectionItemByExternalId(db, usernameHash, item.externalProvider, item.externalItemId, normalizedListType)!
+      findCollectionItemByExternalId(db, usernameHash, item.externalProvider, item.externalItemId, normalizedListType)!,
+      options.viewerUsernameHash
     );
   })();
 };
@@ -169,12 +176,13 @@ export const updateCollectionItem = (
 
 export const updateCollectionItemByRow = (
   db: Database.Database,
-  usernameHash: string,
+  viewerUsernameHash: string,
   existingItem: CollectionItemRow,
   hash: string,
   updatedItem: CollectionItemChangeApiModel,
   listType: CollectionListTypeModel = 'library'
 ): CollectionItemApiModel | undefined => {
+  const usernameHash = existingItem.username_hash;
   const normalizedListType = normalizeListType(listType);
   return db.transaction(() => {
     const externalIdentities = getExternalIdentities(updatedItem);
@@ -183,13 +191,25 @@ export const updateCollectionItemByRow = (
       usernameHash,
       existingItem.canonical_item_id
     );
-    const canonicalItemId = resolveCanonicalItemId(
+    let canonicalItemId = resolveCanonicalItemId(
       db,
       usernameHash,
       updatedItem.externalProvider,
       updatedItem.externalItemId,
       externalIdentities
     );
+    if (existingCanonicalItemUseCount === 1) {
+      // Replacing the last alias set can also remove the identity that supplied the canonical ID.
+      if (canonicalItemId === existingItem.canonical_item_id) {
+        const identities = normalizeExternalIdentities(
+          updatedItem.externalProvider,
+          updatedItem.externalItemId,
+          externalIdentities
+        );
+        canonicalItemId = inferCanonicalItemId(identities, canonicalItemId);
+      }
+      deleteExternalItemIdentitiesForCanonicalItemId(db, usernameHash, existingItem.canonical_item_id);
+    }
 
     db.prepare(
       `UPDATE collection_items SET
@@ -222,7 +242,9 @@ export const updateCollectionItemByRow = (
     replaceItemRelations(db, existingItem.id, updatedItem);
     if (
       normalizedListType === 'tracking' &&
-      (updatedItem.progressCurrent !== undefined || updatedItem.progressTotal !== undefined)
+      (updatedItem.progressCurrent !== undefined || updatedItem.progressTotal !== undefined) &&
+      ((updatedItem.progressCurrent ?? null) !== existingItem.progress_current ||
+        (updatedItem.progressTotal ?? null) !== existingItem.progress_total)
     ) {
       const completeProgress =
         (updatedItem.contentType === 'book' || updatedItem.contentType === 'album') &&
@@ -250,16 +272,14 @@ export const updateCollectionItemByRow = (
         incompleteProgress ? 1 : 0
       );
     }
-    if (existingCanonicalItemUseCount === 1) {
-      deleteExternalItemIdentitiesForCanonicalItemId(db, usernameHash, existingItem.canonical_item_id);
-    }
     upsertExternalItemIdentities(
       db,
       usernameHash,
       canonicalItemId,
       updatedItem.externalProvider,
       updatedItem.externalItemId,
-      externalIdentities
+      externalIdentities,
+      existingItem.id
     );
 
     return toApiItem(
@@ -270,7 +290,8 @@ export const updateCollectionItemByRow = (
         updatedItem.externalProvider,
         updatedItem.externalItemId,
         normalizedListType
-      )!
+      )!,
+      viewerUsernameHash
     );
   })();
 };
@@ -296,6 +317,53 @@ export const updateCollectionItemByExternalId = (
     ? updateCollectionItemByRow(db, usernameHash, existingItem, hash, updatedItem, normalizedListType)
     : undefined;
 };
+
+export const applyMetadataRefresh = (
+  db: Database.Database,
+  accessorHash: string,
+  original: CollectionItemRow,
+  changes:
+    | Pick<CollectionItemChangeApiModel, 'image'>
+    | Pick<CollectionItemChangeApiModel, 'rate' | 'rottenTomatoesRate' | 'metacriticRate'>
+): boolean =>
+  db
+    .transaction(() => {
+      const current = findCollectionItemByExternalId(
+        db,
+        original.username_hash,
+        original.external_provider,
+        original.external_item_id ?? '',
+        original.list_type
+      );
+      if (
+        current?.id !== original.id ||
+        getApiItemHash(current) !== getApiItemHash(original) ||
+        !canAccessShare(
+          db,
+          accessorHash,
+          current.username_hash,
+          current.list_type,
+          current.content_type,
+          'update',
+          current.id
+        )
+      )
+        return false;
+
+      const updated = { ...toCollectionItemChange(toApiItem(db, current)), ...changes };
+      if (isCollectionItemOverLimit(updated)) return false;
+      if ('image' in changes) {
+        db.prepare('UPDATE collection_items SET image = ? WHERE id = ?').run(changes.image, current.id);
+      } else {
+        replaceExternalRatings(db, current.id, updated);
+      }
+      db.prepare('UPDATE collection_items SET content_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+        getItemHash(updated),
+        current.id
+      );
+      return true;
+    })
+    .immediate();
 
 export const deleteCollectionItem = (
   db: Database.Database,
@@ -336,6 +404,92 @@ export const deleteCollectionItemsByUser = (db: Database.Database, usernameHash:
   db.prepare('DELETE FROM external_item_identities WHERE username_hash = ?').run(usernameHash);
   db.prepare('DELETE FROM collection_items WHERE username_hash = ?').run(usernameHash);
 };
+
+export const copyItemToTracking = (
+  db: Database.Database,
+  usernameHash: string,
+  source: CollectionItemRow,
+  markCompleted: boolean,
+  deleteSource = false
+): { item: CollectionItemApiModel; created: boolean; changed: boolean } | null =>
+  db.transaction(() => {
+    const change = toCollectionItemChange(toApiItem(db, source));
+    const ownSource = source.username_hash === usernameHash;
+    const canonicalIds = resolveCanonicalItemIds(
+      db,
+      usernameHash,
+      change.externalProvider,
+      change.externalItemId,
+      getExternalIdentities(change)
+    );
+    if (ownSource && source.canonical_item_id) canonicalIds.push(source.canonical_item_id);
+    if (hasConflictingCanonicalItems(db, usernameHash, canonicalIds)) return null;
+    let tracker = findCollectionItemByExternalId(
+      db,
+      usernameHash,
+      source.external_provider,
+      change.externalItemId,
+      'tracking'
+    );
+    for (const canonicalId of new Set(canonicalIds)) {
+      const match = findCollectionItemByCanonicalItemId(db, usernameHash, canonicalId, 'tracking');
+      // Multiple saved editions can share a discovery identity. Never choose one to modify arbitrarily.
+      if (match && tracker && match.id !== tracker.id) return null;
+      tracker ??= match;
+    }
+    if (tracker && tracker.content_type !== source.content_type) return null;
+
+    const complete = source.content_type === 'movie' || (markCompleted && source.content_type !== 'series');
+    const changed = !tracker || (complete && !tracker.watched_at);
+    let item: CollectionItemApiModel;
+    if (tracker) {
+      if (changed) {
+        db.prepare(
+          `INSERT INTO collection_item_tracker_state (item_id, completed_at)
+           VALUES (?, CURRENT_TIMESTAMP)
+           ON CONFLICT(item_id) DO UPDATE SET completed_at = excluded.completed_at`
+        ).run(tracker.id);
+        tracker = findCollectionItemByExternalId(
+          db,
+          usernameHash,
+          tracker.external_provider,
+          tracker.external_item_id!,
+          'tracking'
+        )!;
+      }
+      item = toApiItem(db, tracker);
+    } else {
+      if (normalizeItem(change)?.externalItemId !== change.externalItemId) return null;
+      change.favorite = false;
+      if (!ownSource) delete change.plannedYear;
+      item = insertCollectionItem(db, usernameHash, getItemHash(change), change, 'tracking', {
+        markCompleted: complete,
+      });
+    }
+    if (deleteSource && ownSource) {
+      deleteCollectionItemByExternalId(
+        db,
+        usernameHash,
+        source.external_provider,
+        change.externalItemId,
+        source.list_type
+      );
+    }
+    return { item, created: !tracker, changed };
+  })();
+
+export const completeTrackingCopies = (
+  db: Database.Database,
+  usernameHash: string,
+  sources: CollectionItemRow[]
+): number =>
+  db.transaction(() => {
+    let changed = 0;
+    for (const source of sources) {
+      if (copyItemToTracking(db, usernameHash, source, true)?.changed) changed++;
+    }
+    return changed;
+  })();
 
 export const collectionItemExistsByImdbId = (db: Database.Database, usernameHash: string, imdbId: string): boolean => {
   return Boolean(

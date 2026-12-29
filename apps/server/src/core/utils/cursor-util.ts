@@ -5,7 +5,8 @@ import type { CollectionCursorPayload, CursorPayload, MatchesCursorPayload } fro
 
 export class CursorValidationError extends Error {}
 
-const MAX_CURSOR_LENGTH = 4096;
+// A 1,024-code-point title can require six JSON bytes per character before base64url and the signature.
+const MAX_CURSOR_LENGTH = 9_216;
 
 export const isCursorToken = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= MAX_CURSOR_LENGTH;

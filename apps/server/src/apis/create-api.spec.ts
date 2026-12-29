@@ -1,11 +1,15 @@
 import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
+import type { CollectionItemChangeApiModel } from '@shared/models/api-model';
 import { getDatabase } from '../core/database/database';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { insertLibraryShare } from '../../test/mocks/share-mock';
+import { findCollectionItemByExternalId, insertCollectionItem } from '../core/database/repositories/collection';
+import { getApiItemHash } from '../core/database/repositories/collection/collection-mapper';
 import { replaceCollectionItemSelections, upsertShare } from '../core/database/repositories/share-repository';
 import type { CollectionItemRow } from '../core/database/repositories/collection/collection-model';
 import { metadataServiceResponse } from '../../test/mocks/metadata-service-response-mock';
+import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
 
 const insertUser = (usernameHash = 'user') => {
   getDatabase()
@@ -13,7 +17,7 @@ const insertUser = (usernameHash = 'user') => {
     .run(usernameHash, `${usernameHash}-token`);
 };
 
-const item = {
+const item: CollectionItemChangeApiModel = {
   image: 'poster.jpg',
   title: 'Custom File',
   genre: ['Drama'],
@@ -38,6 +42,32 @@ describe('create-api', () => {
     vi.unstubAllGlobals();
     vi.resetModules();
     vi.clearAllMocks();
+  });
+
+  it.each([{ targetOwnerShareCode: ['other'] }, { targetOwnerShareCode: '' }, { listType: 'unknown' }])(
+    'rejects invalid scope %j without creating in the caller’s library',
+    async (scope) => {
+      insertUser();
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp({ body: { ...item, ...scope }, usernameHash: 'user' }, response);
+      const { register } = await import('./create-api');
+      register(app);
+      await handlerPromise();
+      expect(response.code).toHaveBeenCalledWith(400);
+      expect(getDatabase().prepare('SELECT id FROM collection_items').all()).toEqual([]);
+    }
+  );
+
+  it('rejects malformed aliases before creating an item or any identities', async () => {
+    insertUser();
+    const response = mockResponse();
+    const body = { ...item, externalIds: [{ source: 'isbn', id: '9780306406158' }] };
+    const { app, handlerPromise } = buildApp({ body, usernameHash: 'user' }, response);
+    (await import('./create-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(getDatabase().prepare('SELECT id FROM collection_items').all()).toEqual([]);
+    expect(getDatabase().prepare('SELECT * FROM external_item_identities').all()).toEqual([]);
   });
 
   it('returns 400 when content is missing', async () => {
@@ -215,6 +245,26 @@ describe('create-api', () => {
     expect(response.code).toHaveBeenCalledWith(409);
   });
 
+  it('rejects aliases that would join two existing items in another list', async () => {
+    insertUser();
+    const db = getDatabase();
+    insertCollectionItem(db, 'user', 'first', item);
+    insertCollectionItem(db, 'user', 'second', { ...item, IMDbId: undefined, externalItemId: 'tt0000002' });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        body: { ...item, listType: 'tracking', externalIds: [{ source: 'omdb', id: 'tt0000002' }] },
+      },
+      response
+    );
+    const { register } = await import('./create-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(409);
+    expect(db.prepare('SELECT COUNT(*) FROM collection_items').pluck().get()).toBe(2);
+  });
+
   it('upgrades existing canonical rows when adding stronger provider identity evidence', async () => {
     insertUser('fallback-user');
     getDatabase()
@@ -380,6 +430,102 @@ describe('create-api', () => {
     });
   });
 
+  it.each([false, true])('respects manual progress during creation (cleared: %s)', async (cleared) => {
+    insertUser();
+    const db = getDatabase();
+    vi.stubGlobal('fetch', async () => {
+      replaceTrackingSeasonsByExternalId(db, 'user', 'omdb', item.externalItemId, [{ season: 1, episodes: 3 }]);
+      db.prepare(
+        'INSERT INTO series_completed_episodes (item_id, season, episode) SELECT id, 1, 3 FROM collection_items'
+      ).run();
+      if (cleared) db.exec('DELETE FROM series_completed_episodes; DELETE FROM series_tracking_seasons');
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        body: { ...item, contentType: 'series', listType: 'tracking' },
+      },
+      response
+    );
+    const { register } = await import('./create-api');
+    register(app);
+    await handlerPromise();
+    const current = findCollectionItemByExternalId(db, 'user', 'omdb', item.externalItemId, 'tracking')!;
+    expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ listType: 'tracking', hash: getApiItemHash(current) }),
+    });
+    expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual(cleared ? [] : [3]);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual(cleared ? [] : [3]);
+  });
+
+  it.each(['revoke', 'deselect', 'replace'])(
+    'skips pending initialization after a shared create (%s)',
+    async (action) => {
+      const { getUserShareCode } = await import('../core/database/repositories/user-repository');
+      insertUser();
+      insertUser('owner');
+      const db = getDatabase();
+      const series = { ...item, contentType: 'series', listType: 'tracking' } as const;
+      upsertShare(db, 'owner', 'user', [
+        {
+          listType: 'tracking',
+          contentType: 'series',
+          canCreate: true,
+          canRead: true,
+          canUpdate: false,
+          canDelete: false,
+          readMode: 'all',
+        },
+      ]);
+      vi.stubGlobal('fetch', async () => {
+        if (action === 'deselect') {
+          upsertShare(db, 'owner', 'user', []);
+          const sibling = { ...series, IMDbId: 'tt0000002', externalItemId: 'tt0000002' };
+          insertCollectionItem(db, 'owner', 'sibling', sibling, 'tracking');
+          const row = findCollectionItemByExternalId(db, 'owner', 'omdb', sibling.externalItemId, 'tracking')!;
+          replaceCollectionItemSelections(db, 'owner', row, [
+            {
+              sharedWithUsernameHash: 'user',
+              permissions: { canRead: true, canCreate: true, canUpdate: false, canDelete: false },
+            },
+          ]);
+        } else if (action === 'revoke') {
+          upsertShare(db, 'owner', 'user', []);
+        } else {
+          db.prepare("DELETE FROM collection_items WHERE username_hash = 'owner'").run();
+          insertCollectionItem(db, 'owner', 'replacement', series, 'tracking');
+        }
+        return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+      });
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp(
+        {
+          usernameHash: 'user',
+          body: { ...series, targetOwnerShareCode: getUserShareCode('owner') },
+        },
+        response
+      );
+      const { register } = await import('./create-api');
+      register(app);
+      await handlerPromise();
+      expect(response.send).toHaveBeenCalledWith({ item: expect.objectContaining({ listType: 'tracking' }) });
+      expect(db.prepare('SELECT * FROM series_tracking_seasons').all()).toEqual([]);
+      if (action === 'replace') {
+        expect(db.prepare('SELECT content_hash FROM collection_items').pluck().get()).toBe('replacement');
+        const replacement = findCollectionItemByExternalId(db, 'owner', 'omdb', item.externalItemId, 'tracking')!;
+        expect(response.send).not.toHaveBeenCalledWith({
+          item: expect.objectContaining({ hash: getApiItemHash(replacement) }),
+        });
+      } else if (action === 'revoke') {
+        expect(db.prepare('SELECT * FROM user_share_grants').all()).toEqual([]);
+      } else {
+        expect(db.prepare('SELECT can_create FROM user_share_grants').pluck().all()).toEqual([1]);
+      }
+    }
+  );
+
   it('stores fetched series metadata when requested', async () => {
     process.env.OMDB_API_KEY = 'key';
     vi.stubGlobal(
@@ -534,20 +680,23 @@ describe('create-api', () => {
     expect(response.send).toHaveBeenCalledWith({ item: expect.objectContaining({ tags: ['#movie'] }) });
   });
 
-  it('creates an item in a shared library when create permission is granted', async () => {
+  it('creates in a shared library and returns the creator’s own completion status', async () => {
     insertUser('owner');
     insertUser('user');
     insertLibraryShare(getDatabase(), 'owner', 'user', { canCreate: true });
+    insertCollectionItem(getDatabase(), 'user', 'tracked', item, 'tracking');
     const { getUserShareCode } = await import('../core/database/repositories/user-repository');
     const response = mockResponse();
-    const request: any = { body: { ...item, targetOwnerShareCode: getUserShareCode('owner') }, usernameHash: 'user' };
+    const request = { body: { ...item, targetOwnerShareCode: getUserShareCode('owner') }, usernameHash: 'user' };
     const { app, handlerPromise } = buildApp(request, response);
 
     const { register } = await import('./create-api');
     register(app);
 
     await handlerPromise();
-    expect(response.send).toHaveBeenCalledWith({ item: expect.objectContaining({ title: 'Custom File' }) });
+    expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ title: 'Custom File', watched: true }),
+    });
     expect(
       getDatabase()
         .prepare('SELECT title FROM collection_items WHERE username_hash = ? AND external_item_id = ?')

@@ -41,7 +41,10 @@ Review the changed files provided. Check each one against the rules below and re
 ### Workspace boundaries
 
 - Shared code belongs in `libs/` — not duplicated across apps
-- Respect project boundaries: `apps/client`, `apps/server`, `apps/metadata-provider`, `libs/components`, `libs/services`, `libs/shared`, `libs/node`, `libs/public`
+- Respect project boundaries: `apps/client`, `apps/server`, `apps/mcp`, `apps/metadata-provider`, `libs/components`, `libs/services`, `libs/shared`, `libs/node`, `libs/public`
+- Enforce [REST API and MCP parity](../project-instructions.md#rest-api-and-mcp-parity) for every API change.
+  Check OpenAPI, tool schemas, credentials, annotations, docs, and `npm run nx -- run mcp:test` coverage.
+  Flag `operationId` renames as breaking tool changes.
 
 ### Android
 

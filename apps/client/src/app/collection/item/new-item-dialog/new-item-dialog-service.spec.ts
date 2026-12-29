@@ -2,6 +2,7 @@ import { ApplicationRef, Component, ElementRef, inject, signal, viewChild, ViewC
 import { TestBed } from '@angular/core/testing';
 import { CollectionService } from '../../collection-service';
 import { NewItemDialogService } from './new-item-dialog-service';
+import { buildMetadataItem } from './metadata-item-util';
 import {
   initialSpinnerLoadingState,
   spinnerLoadingStateToken,
@@ -97,6 +98,7 @@ describe('NewItemDialogService', () => {
           },
         })
       ),
+      markAllTrackingCompletedByExternalId: vi.fn(),
       addTrackingItemByExternalId: vi.fn(() =>
         of({
           item: {
@@ -105,17 +107,7 @@ describe('NewItemDialogService', () => {
             externalProvider: 'omdb',
             externalItemId: 'tt123',
             listType: 'tracking',
-          },
-        })
-      ),
-      markAllTrackingCompletedByExternalId: vi.fn(() =>
-        of({
-          item: {
-            title: 'Title',
-            IMDbId: 'tt123',
-            externalProvider: 'omdb',
-            externalItemId: 'tt123',
-            listType: 'tracking',
+            watchedAt: '2026-01-01',
             tags: ['#series', '#completed'],
           },
         })
@@ -470,7 +462,7 @@ describe('NewItemDialogService', () => {
   });
 
   it.each([undefined, 'owner-code'])(
-    'saveManual creates and completes a tracking copy for owner %s',
+    'saveManual completes the returned personal tracker for source owner %s',
     async (targetOwnerShareCode) => {
       api.create.mockReturnValue(
         createResponse({
@@ -492,18 +484,44 @@ describe('NewItemDialogService', () => {
         'omdb',
         'tt1234567',
         undefined,
-        targetOwnerShareCode
+        targetOwnerShareCode,
+        true
       );
-      expect(api.markAllTrackingCompletedByExternalId).toHaveBeenCalledWith(
-        'omdb',
-        'tt1234567',
-        {},
-        targetOwnerShareCode
-      );
+      expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
     }
   );
 
-  it('saveManual finalizes the created item when marking the tracker series watched fails', async () => {
+  it('completes the personal tracker returned for a shared photo-import row', async () => {
+    const result = await firstValueFrom(
+      service.applySideEffects({
+        collectionItem: {
+          ...buildMetadataItem(buildSelectedContent({ contentType: 'series', providerItemId: 'owner-series' })),
+          ownerShareCode: 'owner-code',
+          titleLower: 'title',
+          listType: 'library',
+          hash: 'library-hash',
+          watchedAt: null,
+        },
+        listType: 'library',
+        finished: false,
+        copyToTrackingAsCompleted: true,
+        targetOwnerShareCode: 'owner-code',
+        selectedContentIsMovie: false,
+        selectedContentIsSeries: true,
+      })
+    );
+    expect(api.addTrackingItemByExternalId).toHaveBeenCalledExactlyOnceWith(
+      'omdb',
+      'owner-series',
+      undefined,
+      'owner-code',
+      true
+    );
+    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
+    expect(result.trackerUpdateFailed).toBe(false);
+  });
+
+  it.each(['conflict', 'older server'])('does not retry a series copy after %s', async (failure) => {
     const createdItem = {
       title: 'Manual Title',
       IMDbId: 'tt1234567',
@@ -511,7 +529,9 @@ describe('NewItemDialogService', () => {
       externalItemId: 'tt1234567',
     };
     api.create.mockReturnValue(createResponse(createdItem));
-    api.markAllTrackingCompletedByExternalId.mockReturnValue(throwError(() => new Error('tracker failed')));
+    api.addTrackingItemByExternalId.mockReturnValue(
+      failure === 'conflict' ? throwError(() => new Error('tracker failed')) : of({ item: { watchedAt: null } })
+    );
 
     await expect(
       firstValueFrom(
@@ -521,7 +541,8 @@ describe('NewItemDialogService', () => {
       )
     ).resolves.toEqual(createdItem);
 
-    expect(collection.addCollectionItem).toHaveBeenCalledTimes(1);
+    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
+    expect(collection.addCollectionItem).toHaveBeenCalledTimes(failure === 'conflict' ? 1 : 2);
     expect(collection.addCollectionItem).toHaveBeenCalledWith(createdItem, true);
     expect(collection.triggerReload).toHaveBeenCalled();
     expect(toastStore.state.message()).toBe('t:Toast.NewItemTrackerUpdateError');
@@ -804,8 +825,8 @@ describe('NewItemDialogService', () => {
       })
     );
 
-    expect(api.addTrackingItemByExternalId).toHaveBeenCalledWith('omdb', 'tt123', undefined, 'owner-code');
-    expect(api.markAllTrackingCompletedByExternalId).toHaveBeenCalledWith('omdb', 'tt123', {}, 'owner-code');
+    expect(api.addTrackingItemByExternalId).toHaveBeenCalledWith('omdb', 'tt123', undefined, 'owner-code', true);
+    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
     expect(collection.addCollectionItem).toHaveBeenCalledWith(
       { title: 'Title', IMDbId: 'tt123', externalProvider: 'omdb', externalItemId: 'tt123' },
       true
@@ -817,6 +838,7 @@ describe('NewItemDialogService', () => {
         externalProvider: 'omdb',
         externalItemId: 'tt123',
         listType: 'tracking',
+        watchedAt: '2026-01-01',
         tags: ['#series', '#completed'],
       },
       true

@@ -6,16 +6,23 @@ import {
 } from '@shared/models/api-model';
 import Database from 'better-sqlite3';
 import { ExternalItemIdentityModel } from '@shared/models/external-metadata-provider-model';
-import { resolveCanonicalItemId } from '../external-item-identity-repository';
+import { resolveCanonicalItemId, resolveCanonicalItemIds } from '../external-item-identity-repository';
 import { ExternalIdentityRow } from '../external-item-identity-model';
 import { toApiItem } from './collection-mapper';
-import { buildItemWhere, buildReadableItemScope, normalizeLimit, normalizeListType } from './collection-query';
+import {
+  buildItemWhere,
+  buildReadableItemScope,
+  normalizeLimit,
+  normalizeListType,
+  trackingTwinId,
+} from './collection-query';
 import { createCollectionFilterHash, decodeCursor, encodeCursor } from '../../../utils/cursor-util';
 import {
   AiSearchCollectionItem,
   CollectionItemOrderOptions,
   CollectionItemQueryOptions,
   CollectionItemRow,
+  MetadataRefreshTarget,
   collectionItemProjection,
 } from './collection-model';
 
@@ -205,43 +212,41 @@ const toAiSearchItem = (
   };
 };
 
-export const findCollectionItems = (
+export const findMetadataRefreshTargets = (
   db: Database.Database,
-  usernameHashes: string[],
-  offset: number,
-  limit: number,
-  listType: CollectionListTypeModel | 'all' = 'library',
-  viewerUsernameHash = usernameHashes[0],
-  excludeContentTypes?: readonly CollectionItemContentTypeModel[],
-  includeItemIds?: readonly number[]
-): CollectionItemApiModel[] => {
-  const whereParts = [`username_hash IN (${usernameHashes.map(() => '?').join(', ')})`];
-  const params: unknown[] = [...usernameHashes];
-  if (listType !== 'all') {
-    whereParts.push('list_type = ?');
-    params.push(normalizeListType(listType));
-  }
-  if (excludeContentTypes?.length) {
-    whereParts.push(`content_type NOT IN (${excludeContentTypes.map(() => '?').join(', ')})`);
-    params.push(...excludeContentTypes);
-  }
-  if (includeItemIds) {
-    whereParts.push('id IN (SELECT value FROM json_each(?))');
-    params.push(JSON.stringify(includeItemIds));
-  }
-  params.push(limit, offset);
-  const rows = db
+  ownerHash: string,
+  sharedLibraryItemIds?: readonly number[],
+  excludeContentType?: CollectionItemContentTypeModel
+): MetadataRefreshTarget[] =>
+  db
     .prepare(
-      `SELECT ${collectionItemProjection()}
-        FROM collection_items
-        WHERE ${whereParts.join(' AND ')}
-        ORDER BY created_at DESC, id DESC
-        LIMIT ? OFFSET ?`
+      `SELECT id, list_type, content_hash, tracking_revision FROM collection_items
+       WHERE username_hash = ?
+         ${sharedLibraryItemIds ? "AND list_type = 'library' AND id IN (SELECT value FROM json_each(?))" : ''}
+         ${excludeContentType ? 'AND content_type <> ?' : ''}
+       ORDER BY created_at DESC, id DESC`
     )
-    .all(...params) as CollectionItemRow[];
+    .all(
+      ownerHash,
+      ...(sharedLibraryItemIds ? [JSON.stringify(sharedLibraryItemIds)] : []),
+      ...(excludeContentType ? [excludeContentType] : [])
+    ) as MetadataRefreshTarget[];
 
-  return rows.map((row) => toApiItem(db, row, viewerUsernameHash));
-};
+// Keep only row versions in memory between batches, without holding a SQLite cursor across network calls.
+export const findMetadataRefreshBatch = (
+  db: Database.Database,
+  targets: MetadataRefreshTarget[]
+): CollectionItemRow[] =>
+  db
+    .prepare(
+      `SELECT ${collectionItemProjection()} FROM json_each(?) target
+       JOIN collection_items ON collection_items.id = target.value ->> 'id'
+         AND list_type = target.value ->> 'list_type'
+         AND content_hash = target.value ->> 'content_hash'
+         AND tracking_revision = target.value ->> 'tracking_revision'
+       ORDER BY target.key`
+    )
+    .all(JSON.stringify(targets)) as CollectionItemRow[];
 
 export const searchCollectionItems = (
   db: Database.Database,
@@ -380,35 +385,6 @@ export const searchCollectionItems = (
   };
 };
 
-export const collectionExternalItemExistsInList = (
-  db: Database.Database,
-  usernameHashes: string[],
-  externalProvider: string,
-  externalItemId: string,
-  listType: CollectionListTypeModel = 'library'
-): boolean => {
-  const row = db
-    .prepare(
-      `SELECT 1 FROM collection_items WHERE username_hash IN (${usernameHashes.map(() => '?').join(', ')}) AND external_provider = ? AND external_item_id = ? AND list_type = ? LIMIT 1`
-    )
-    .get(...usernameHashes, externalProvider, externalItemId, normalizeListType(listType));
-  return !!row;
-};
-
-export const collectionCanonicalItemExistsInList = (
-  db: Database.Database,
-  usernameHashes: string[],
-  canonicalItemId: string,
-  listType: CollectionListTypeModel = 'library'
-): boolean => {
-  const row = db
-    .prepare(
-      `SELECT 1 FROM collection_items WHERE username_hash IN (${usernameHashes.map(() => '?').join(', ')}) AND canonical_item_id = ? AND list_type = ? LIMIT 1`
-    )
-    .get(...usernameHashes, canonicalItemId, normalizeListType(listType));
-  return !!row;
-};
-
 export const collectionCanonicalItemExists = (
   db: Database.Database,
   usernameHashes: string[],
@@ -421,6 +397,21 @@ export const collectionCanonicalItemExists = (
     .get(...usernameHashes, canonicalItemId);
   return !!row;
 };
+
+// Aliases belong to the whole account, even when the new item is going into an empty list.
+export const hasConflictingCanonicalItems = (
+  db: Database.Database,
+  usernameHash: string,
+  canonicalItemIds: string[]
+): boolean =>
+  canonicalItemIds.length > 1 &&
+  !!db
+    .prepare(
+      `SELECT DISTINCT canonical_item_id FROM collection_items
+       WHERE username_hash = ? AND canonical_item_id IN (SELECT value FROM json_each(?))
+       LIMIT 1 OFFSET 1`
+    )
+    .get(usernameHash, JSON.stringify(canonicalItemIds));
 
 export const findCollectionItemsForPrompt = (
   db: Database.Database,
@@ -486,34 +477,34 @@ export const findRandomCollectionItem = (
   return row ? toApiItem(db, row, viewerUsernameHash) : undefined;
 };
 
-export const countCollectionItems = (
+export const ownershipListFor = (contentType: CollectionItemContentTypeModel): CollectionListTypeModel =>
+  contentType === 'book' ? 'books' : contentType === 'album' ? 'music' : 'library';
+
+export const findTrackingCopiesForSources = (
   db: Database.Database,
-  usernameHashes: string[],
-  listType: CollectionListTypeModel | 'all' = 'library',
-  excludeContentTypes?: readonly CollectionItemContentTypeModel[],
-  includeItemIds?: readonly number[]
-): number => {
-  const whereParts = [`username_hash IN (${usernameHashes.map(() => '?').join(', ')})`];
-  const params: unknown[] = [...usernameHashes];
-  if (listType !== 'all') {
-    whereParts.push('list_type = ?');
-    params.push(normalizeListType(listType));
-  }
-  if (excludeContentTypes?.length) {
-    whereParts.push(`content_type NOT IN (${excludeContentTypes.map(() => '?').join(', ')})`);
-    params.push(...excludeContentTypes);
-  }
-  if (includeItemIds) {
-    whereParts.push('id IN (SELECT value FROM json_each(?))');
-    params.push(JSON.stringify(includeItemIds));
-  }
-  const row = db
+  usernameHash: string,
+  sourceOwnerHash: string,
+  contentType: CollectionItemContentTypeModel,
+  sourceItemIds?: readonly number[]
+): CollectionItemRow[] => {
+  const listType = ownershipListFor(contentType);
+  return db
     .prepare(
-      `SELECT COUNT(*) as count FROM collection_items
-       WHERE ${whereParts.join(' AND ')}`
+      `SELECT ${collectionItemProjection()} FROM collection_items
+       WHERE id IN (
+         SELECT ${trackingTwinId('source', 'mutation')} FROM collection_items source
+         WHERE source.username_hash = ? AND source.list_type = ? AND source.content_type = ?
+           ${sourceItemIds ? 'AND source.id IN (SELECT value FROM json_each(?))' : ''}
+       )
+       ORDER BY id`
     )
-    .get(...params) as { count: number };
-  return row.count;
+    .all(
+      usernameHash,
+      sourceOwnerHash,
+      listType,
+      contentType,
+      ...(sourceItemIds ? [JSON.stringify(sourceItemIds)] : [])
+    ) as CollectionItemRow[];
 };
 
 export const findCollectionItemByImdbId = (
@@ -578,11 +569,25 @@ export const findCollectionItemByExternalIdOrCanonicalItemId = (
   usernameHash: string,
   externalProvider: string,
   externalItemId: string,
-  listType: CollectionListTypeModel = 'library'
+  listType: CollectionListTypeModel = 'library',
+  externalIds?: ExternalItemIdentityModel[]
 ): CollectionItemRow | undefined => {
   const exactItem = findCollectionItemByExternalId(db, usernameHash, externalProvider, externalItemId, listType);
   if (exactItem) return exactItem;
 
+  // Duplicate checks consider every creation candidate. Single-target mutations must not broaden their lookup.
+  if (externalIds !== undefined) {
+    const candidates = resolveCanonicalItemIds(db, usernameHash, externalProvider, externalItemId, externalIds);
+    // CROSS JOIN keeps json_each on the outside so SQLite probes the canonical index once per candidate.
+    return db
+      .prepare(
+        `SELECT ${collectionItemProjection()}
+         FROM json_each(?) candidate CROSS JOIN collection_items
+         WHERE username_hash = ? AND list_type = ? AND canonical_item_id = candidate.value
+         ORDER BY candidate.key LIMIT 1`
+      )
+      .get(JSON.stringify(candidates), usernameHash, normalizeListType(listType)) as CollectionItemRow | undefined;
+  }
   const canonicalItemId = resolveCanonicalItemId(db, usernameHash, externalProvider, externalItemId);
   return findCollectionItemByCanonicalItemId(db, usernameHash, canonicalItemId, listType);
 };
@@ -592,7 +597,7 @@ export const findAllCollectionItemsByUser = (db: Database.Database, usernameHash
     .prepare(
       `SELECT ${collectionItemProjection()} FROM collection_items
        WHERE username_hash = ?
-       ORDER BY list_type, created_at DESC, id DESC`
+       ORDER BY created_at DESC, id DESC`
     )
     .all(usernameHash) as CollectionItemRow[];
 

@@ -5,6 +5,8 @@ import { getDatabase } from '../core/database/database';
 import { getItemHash, normalizeItem } from '../core/utils/collection-item-util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { insertLibraryShare } from '../../test/mocks/share-mock';
+import { findCollectionItemByExternalId, insertCollectionItem } from '../core/database/repositories/collection';
+import { getApiItemHash } from '../core/database/repositories/collection/collection-mapper';
 import { replaceCollectionItemSelections, upsertShare } from '../core/database/repositories/share-repository';
 import type { CollectionItemRow } from '../core/database/repositories/collection/collection-model';
 
@@ -72,8 +74,32 @@ const updatedItem: CollectionItemChangeApiModel = {
 };
 
 const updatedItemHash = getItemHash(normalizeItem(updatedItem)!);
+const trackerHash = (provider = 'omdb', externalItemId = 'tt-change') =>
+  getApiItemHash(findCollectionItemByExternalId(getDatabase(), 'user', provider, externalItemId, 'tracking')!);
 
 describe('change-api', () => {
+  it.each([{ ownerShareCode: ['other', 'other'] }, { listType: ['library', 'tracking'] }])(
+    'does not edit the caller’s library for an invalid scope %j',
+    async (query) => {
+      insertItem();
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp(
+        {
+          params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
+          query,
+          body: { ...updatedItem, hash: 'abc123' },
+          usernameHash: 'user',
+        },
+        response
+      );
+      const { register } = await import('./change-api');
+      register(app);
+      await handlerPromise();
+      expect(response.code).toHaveBeenCalledWith(400);
+      expect(getDatabase().prepare('SELECT title FROM collection_items').pluck().get()).toBe('Old');
+    }
+  );
+
   it('includes a preserved planned year in the concurrency hash when an update omits it', async () => {
     const legacyHash = getItemHash(normalizeItem(updatedItem)!);
     const plannedHash = getItemHash(normalizeItem({ ...updatedItem, plannedYear: 2026 })!);
@@ -103,11 +129,11 @@ describe('change-api', () => {
     vi.clearAllMocks();
   });
 
-  it('returns 400 when content is missing', async () => {
+  it.each([undefined, null, {}])('returns 400 when content is missing: %j', async (body) => {
     const response = mockResponse();
-    const request: any = {
+    const request = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
-      body: {},
+      body,
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -135,10 +161,13 @@ describe('change-api', () => {
     expect(response.code).toHaveBeenCalledWith(400);
   });
 
-  it('returns 400 when external provider is unsupported', async () => {
+  it.each([
+    { externalIdentitySource: 'tmdb', externalIdentityId: '603' },
+    { externalIdentitySource: 'isbn', externalIdentityId: '9780306406156' },
+  ])('returns 400 for invalid $externalIdentitySource identity', async (params) => {
     const response = mockResponse();
     const request: any = {
-      params: { externalIdentitySource: 'tmdb', externalIdentityId: '603' },
+      params,
       body: { ...updatedItem, hash: 'abc123' },
       usernameHash: 'user',
     };
@@ -230,6 +259,33 @@ describe('change-api', () => {
     expect(response.code).toHaveBeenCalledWith(409);
   });
 
+  it('rejects an edit that joins previously separate identities across lists', async () => {
+    insertItem();
+    insertCollectionItem(
+      getDatabase(),
+      'user',
+      'other',
+      { ...updatedItem, IMDbId: undefined, externalItemId: 'other' },
+      'wishlist'
+    );
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
+        body: { ...updatedItem, hash: 'abc123', externalIds: [{ source: 'omdb', id: 'other' }] },
+      },
+      response
+    );
+    const { register } = await import('./change-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(409);
+    expect(
+      getDatabase().prepare("SELECT content_hash FROM collection_items WHERE list_type='library'").pluck().get()
+    ).toBe('abc123');
+  });
+
   it('returns 409 when changing canonical identity to an existing item', async () => {
     insertItem();
     getDatabase()
@@ -282,7 +338,7 @@ describe('change-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
       query: { listType: 'tracking' },
-      body: { ...updatedItem, contentType: 'series', hash: 'abc123' },
+      body: { ...updatedItem, contentType: 'series', hash: trackerHash() },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -295,6 +351,7 @@ describe('change-api', () => {
       item: expect.objectContaining({
         title: 'Updated',
         listType: 'tracking',
+        hash: trackerHash(),
         contentType: 'series',
         tags: [],
       }),
@@ -398,7 +455,7 @@ describe('change-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
       query: { listType: 'tracking' },
-      body: { ...updatedItem, contentType: 'series', hash: 'abc123' },
+      body: { ...updatedItem, contentType: 'series', hash: trackerHash() },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -416,13 +473,38 @@ describe('change-api', () => {
     });
   });
 
+  it.each(['seasons', 'episodes'])('blocks conversion of a series with saved %s', async (data) => {
+    insertItem('abc123', 'user', 'tracking');
+    const db = getDatabase();
+    const row = findCollectionItemByExternalId(db, 'user', 'omdb', 'tt-change', 'tracking')!;
+    if (data === 'seasons')
+      db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 1)').run(row.id);
+    else db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 1)').run(row.id);
+    const hash = trackerHash();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
+        query: { listType: 'tracking' },
+        body: { ...updatedItem, contentType: 'movie', hash },
+        usernameHash: 'user',
+      },
+      response
+    );
+    (await import('./change-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(409);
+    expect(trackerHash()).toBe(hash);
+    expect(db.prepare('SELECT content_type FROM collection_items').pluck().get()).toBe('series');
+  });
+
   it('updates a tracking item with a movie type', async () => {
     insertItem('abc123', 'user', 'tracking');
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
       query: { listType: 'tracking' },
-      body: { ...updatedItem, contentType: 'movie', hash: 'abc123' },
+      body: { ...updatedItem, contentType: 'movie', hash: trackerHash() },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -493,16 +575,18 @@ describe('change-api', () => {
     });
   });
 
-  it('updates an item in a shared library when update permission is granted', async () => {
+  it('updates a shared library item without exposing the owner’s private completion status', async () => {
     insertItem('abc123', 'owner');
     insertUser('user');
+    insertCollectionItem(getDatabase(), 'owner', 'tracked', updatedItem, 'tracking');
+    const library = findCollectionItemByExternalId(getDatabase(), 'owner', 'omdb', 'tt-change', 'library')!;
     insertLibraryShare(getDatabase(), 'owner', 'user', { canUpdate: true });
     const { getUserShareCode } = await import('../core/database/repositories/user-repository');
     const response = mockResponse();
-    const request: any = {
+    const request = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-change' },
       query: { ownerShareCode: getUserShareCode('owner') },
-      body: { ...updatedItem, hash: 'abc123' },
+      body: { ...updatedItem, hash: getApiItemHash(library) },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -512,11 +596,13 @@ describe('change-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({
-      item: expect.objectContaining({ title: 'Updated', ownerShareCode: getUserShareCode('owner') }),
+      item: expect.objectContaining({ title: 'Updated', ownerShareCode: getUserShareCode('owner'), watched: false }),
     });
     expect(
       getDatabase()
-        .prepare('SELECT title FROM collection_items WHERE username_hash = ? AND external_item_id = ?')
+        .prepare(
+          "SELECT title FROM collection_items WHERE username_hash = ? AND external_item_id = ? AND list_type = 'library'"
+        )
         .get('owner', 'tt-change')
     ).toEqual({ title: 'Updated' });
   });
@@ -927,7 +1013,7 @@ describe('change-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'openlibrary', externalIdentityId: '9780306406157' },
       query: { listType: 'tracking' },
-      body: { ...bookItem, hash: 'book-hash' },
+      body: { ...bookItem, hash: trackerHash(bookItem.externalProvider, bookItem.externalItemId) },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -950,6 +1036,73 @@ describe('change-api', () => {
         )
         .get(itemId)
     ).toEqual({ completed_at: null, progress_current: 55, progress_total: 200 });
+
+    const savedHash = trackerHash(bookItem.externalProvider, bookItem.externalItemId);
+    expect(savedHash).not.toBe(request.body.hash);
+    expect(response.send).toHaveBeenCalledWith({ item: expect.objectContaining({ hash: savedHash }) });
+    expect(db.prepare('SELECT content_hash FROM collection_items').pluck().get()).toBe(
+      getItemHash(normalizeItem(bookItem)!)
+    );
+    const staleResponse = mockResponse();
+    const stale = buildApp(request, staleResponse);
+    register(stale.app);
+    await stale.handlerPromise();
+    expect(staleResponse.code).toHaveBeenCalledWith(409);
+    const legacyResponse = mockResponse();
+    const legacy = buildApp(
+      { ...request, body: { ...bookItem, progressCurrent: undefined, progressTotal: undefined, hash: savedHash } },
+      legacyResponse
+    );
+    register(legacy.app);
+    await legacy.handlerPromise();
+    expect(legacyResponse.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ progressCurrent: 55, progressTotal: 200, hash: savedHash }),
+    });
+  });
+
+  it.each([
+    [{ progressCurrent: 6 }, 6, 10],
+    [{ progressTotal: 12 }, 5, 12],
+    [{ progressCurrent: null }, null, 10],
+    [{ progressTotal: null }, 5, null],
+    [{ progressCurrent: 11 }, 5, 10],
+    [{ progressTotal: 4 }, 5, 10],
+  ] as const)('merges and validates a partial progress edit %j', async (change, current, total) => {
+    insertUser();
+    const book = {
+      ...updatedItem,
+      IMDbId: undefined,
+      externalProvider: 'openlibrary',
+      externalItemId: 'OL1W',
+      contentType: 'book',
+    } as const;
+    const original = insertCollectionItem(
+      getDatabase(),
+      'user',
+      'hash',
+      { ...book, progressCurrent: 5, progressTotal: 10 },
+      'tracking'
+    );
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        params: { externalIdentitySource: book.externalProvider, externalIdentityId: book.externalItemId },
+        query: { listType: 'tracking' },
+        body: { ...book, ...change, hash: original.hash },
+        usernameHash: 'user',
+      },
+      response
+    );
+    (await import('./change-api')).register(app);
+    await handlerPromise();
+    if (current === 5 && total === 10) expect(response.code).toHaveBeenCalledWith(400);
+    else
+      expect(response.send).toHaveBeenCalledWith({
+        item: expect.objectContaining({ progressCurrent: current, progressTotal: total }),
+      });
+    expect(
+      getDatabase().prepare('SELECT progress_current, progress_total FROM collection_item_tracker_state').get()
+    ).toEqual({ progress_current: current, progress_total: total });
   });
 
   it('marks a tracking book completed when progress current equals total', async () => {
@@ -1008,7 +1161,7 @@ describe('change-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'openlibrary', externalIdentityId: '9780306406157' },
       query: { listType: 'tracking' },
-      body: { ...bookItem, hash: 'book-hash' },
+      body: { ...bookItem, hash: trackerHash(bookItem.externalProvider, bookItem.externalItemId) },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -1090,7 +1243,7 @@ describe('change-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'openlibrary', externalIdentityId: '9780306406157' },
       query: { listType: 'tracking' },
-      body: { ...bookItem, hash: 'book-hash' },
+      body: { ...bookItem, hash: trackerHash(bookItem.externalProvider, bookItem.externalItemId) },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -1170,7 +1323,7 @@ describe('change-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'openlibrary', externalIdentityId: '9780306406157' },
       query: { listType: 'tracking' },
-      body: { ...bookItem, hash: 'book-hash' },
+      body: { ...bookItem, hash: trackerHash(bookItem.externalProvider, bookItem.externalItemId) },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -1238,7 +1391,7 @@ describe('change-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'openlibrary', externalIdentityId: '9780306406157' },
       query: { listType: 'tracking' },
-      body: { ...bookItem, hash: 'book-hash' },
+      body: { ...bookItem, hash: trackerHash(bookItem.externalProvider, bookItem.externalItemId) },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);

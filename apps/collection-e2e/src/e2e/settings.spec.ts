@@ -306,21 +306,26 @@ test.describe('Settings - mark all completed / uncompleted', () => {
     await expect(collectionPage.getEmptyState()).toBeVisible();
   });
 
-  test('removes all tracked series data and persists an empty tracking', async ({ api, page }) => {
+  test('removes all tracked series data without deleting a tracked movie', async ({ api, page }) => {
+    await api.request('POST', '/api/v1/collection-items', {
+      ...buildCollectionItem('Retained Movie', 'movie', 'tt8000006'),
+      listType: 'tracking',
+    });
     await api.request('POST', '/api/v1/collection-items', {
       ...buildCollectionItem('Tracked Series', 'series', 'tt8000005'),
       listType: 'tracking',
     });
     await collectionPage.visitTracking();
-    await expect(collectionPage.getListItems()).toHaveCount(1);
-    await expect(collectionPage.getListItems()).toContainText('Tracked Series');
+    await expect(collectionPage.getListItems()).toHaveCount(2);
+    await expect(collectionPage.getListItems().filter({ hasText: 'Tracked Series' })).toBeVisible();
     await settingsPage.visitManageTrackerData();
-    const responsePromise = waitForApiResponse(page, 'DELETE', '/api/v1/collection-items/tracking');
+    const responsePromise = waitForApiResponse(page, 'DELETE', '/api/v1/collection-items/tracking/series/all');
     await settingsPage.getRemoveAllTrackedSeriesDataButton().click();
     await createMessageDialog(page).confirm('Series');
     expect((await responsePromise).status()).toBe(200);
     await collectionPage.visitTracking();
-    await expect(collectionPage.getEmptyState()).toBeVisible();
+    await expect(collectionPage.getListItems()).toHaveCount(1);
+    await expect(collectionPage.getListItems()).toContainText('Retained Movie');
   });
 });
 

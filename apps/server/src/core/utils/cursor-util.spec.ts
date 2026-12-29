@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { createHmac } from 'node:crypto';
-import { createCollectionFilterHash, CursorValidationError, decodeCursor, encodeCursor } from './cursor-util';
+import {
+  createCollectionFilterHash,
+  CursorValidationError,
+  decodeCursor,
+  encodeCursor,
+  isCursorToken,
+} from './cursor-util';
 
 const encodeRawCursor = (payload: Record<string, unknown>, secret: string): string => {
   const encodedPayload = Buffer.from(JSON.stringify(payload)).toString('base64url');
@@ -86,8 +92,17 @@ describe('cursor-util', () => {
     expect(() => decodeCursor(cursor, 'collection', filterHash, secret)).toThrow(CursorValidationError);
   });
 
+  it.each(['🎬', '界', 'İ', '\u0001'])('accepts a full-length alphabetical boundary using %j', (character) => {
+    const sortValue = character.repeat(1024).toLowerCase();
+    const cursor = encodeCursor({ version: 1, kind: 'collection', sortValue, rowId: 42, filterHash }, secret);
+    expect(isCursorToken(cursor)).toBe(true);
+    expect(decodeCursor(cursor, 'collection', filterHash, secret).sortValue).toBe(sortValue);
+  });
+
   it('rejects oversized cursors before decoding', () => {
-    expect(() => decodeCursor('x'.repeat(4097), 'collection', filterHash, secret)).toThrow(CursorValidationError);
+    expect(isCursorToken('x'.repeat(9216))).toBe(true);
+    expect(isCursorToken('x'.repeat(9217))).toBe(false);
+    expect(() => decodeCursor('x'.repeat(9217), 'collection', filterHash, secret)).toThrow(CursorValidationError);
   });
 
   it('normalizes equivalent filter values before hashing', () => {

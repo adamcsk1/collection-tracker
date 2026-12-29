@@ -79,7 +79,10 @@ Issue description and why it matters. Suggested fix.
 - Each route `*-api.ts` registrar must register one HTTP operation. Different methods on the same path belong in separate files; plugin registrars such as `docs-api.ts` are exempt.
 - Persistence must go through the existing SQLite database layer and repository modules under `apps/server/src/core/database/repositories/` unless a nearby established pattern requires otherwise.
 - Schema changes must include migrations under `apps/server/src/migrations/` and be wired through the server migration flow.
-- API request and response shape changes must update `apps/server/public/server-api.yaml`.
+- For every REST addition, removal, rename, or change to requests, responses, authentication, or side effects, enforce
+  [REST API and MCP parity](./project-instructions.md#rest-api-and-mcp-parity). Check `apps/server/public/server-api.yaml`,
+  generated tool schemas, credential handling, annotations, documentation, and real stdio coverage in
+  `apps/server/test/mcp-contract.spec.ts`. Flag `operationId` renames as breaking MCP changes. Verify `npm run nx -- run mcp:test`.
 - The API base is `/api/v1`; canonical endpoint families are `/auth`, `/users/me`, `/collection-items`, `/external-metadata`, `/images`, and `/ai`. Do not accept reintroduction of replaced legacy paths or compatibility aliases without an explicit external-consumer requirement.
 - JSON successes must use `{ data }`; cursor pages must use `{ data: [], page: { limit, hasMore, nextCursor } }`. `204` and binary responses are the exceptions. JSON errors must use RFC 9457 `application/problem+json`.
 - Collection cursor pagination has a maximum limit of `100` and no exact total. Normal collection ordering must use keyset pagination over `createdAt` or `alphabet` plus `id`; cursors must be HMAC-signed and bound to viewer and filter context. Matched AI pagination uses the last visible rank and item ID as its signed, identity-bound keyset boundary.

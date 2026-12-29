@@ -21,6 +21,20 @@ describe('health-api', () => {
     await handlerPromise();
 
     expect(response.send).toHaveBeenCalledWith({ status: 'warn' });
+    expect(response.header).toHaveBeenCalledWith('X-Tracker-Write-Contract', '4');
+  });
+
+  it('advertises the write contract on HEAD without collecting diagnostics', async () => {
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ method: 'HEAD' }, response);
+    const { register } = await import('./health-api');
+    const { getHealth } = await import('@server/core/health/health');
+    vi.mocked(getHealth).mockClear();
+    register(app);
+    await handlerPromise();
+    expect(getHealth).not.toHaveBeenCalled();
+    expect(response.header).toHaveBeenCalledWith('X-Tracker-Write-Contract', '4');
+    expect(response.send).toHaveBeenCalledWith();
   });
 
   it('registers the dedicated health rate limit', async () => {
