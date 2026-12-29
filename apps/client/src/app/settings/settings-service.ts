@@ -3,7 +3,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { toastStateToken } from '@components/toast/toast-store';
 import { ApiService } from '@services/api/api-service';
 import { SharedApiService } from '@services/api/shared-api-service';
-import { themeStateToken } from '@services/theme/theme-store';
+import { initialThemeState, themeStateToken } from '@services/theme/theme-store';
 import { WebstorageService } from '@services/webstorage/webstorage-service';
 import {
   STORAGE_CLEAR_LOCAL_STORAGE_AFTER_LOGOUT,
@@ -28,9 +28,11 @@ import { DEFAULT_COLLECTION_FEATURE_PREFERENCES } from '@shared/constants/collec
 import { parseCollectionFeaturePreferences } from '@shared/utils/collection-feature-preferences-util';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
 import { catchError, EMPTY, finalize, map, Observable, of, switchMap, tap } from 'rxjs';
-import { mainStateToken } from '../main/main-store';
+import { initialMainState, mainStateToken } from '../main/main-store';
 import { sharesStateToken } from '../shares/shares-store';
+import { createSettingsLoader } from './settings-loader-util';
 import { SettingsModel } from './settings-model';
+import { SettingsWriteQueue } from './settings-write-queue';
 
 @Injectable({ providedIn: 'root' })
 export class SettingsService {
@@ -43,29 +45,18 @@ export class SettingsService {
   private readonly themeState = inject(themeStateToken);
   private readonly toastState = inject(toastStateToken);
   private readonly destroyRef = inject(DestroyRef);
-  private readonly collectionFeaturePreferencesQueue: CollectionFeaturePreferencesModel[] = [];
-  private readonly defaultCollectionOwnersQueue: Array<{
-    defaults: CollectionOwnerDefaultModel[];
-    ownerRevisions: Map<string, number>;
-  }> = [];
-  private readonly removedDefaultOwnerShareCodes = new Set<string>();
-  private readonly defaultOwnerRevisions = new Map<string, number>();
+  private readonly writes = inject(SettingsWriteQueue);
+  private ownerQueue: CollectionOwnerDefaultModel[][] = [];
   private persistedDefaultCollectionOwners: CollectionOwnerDefaultModel[] = [];
-  private collectionFeaturePreferencesSaveInProgress = false;
-  private defaultCollectionOwnersSaveInProgress = false;
+  public readonly ensureUserSettingsLoaded = createSettingsLoader(
+    () => this.api.getUserSettings(),
+    (settings) => this.applyUserSettings(settings)
+  );
 
-  public preloadUserSettings(): Observable<void> {
-    return this.api.getUserSettings().pipe(
-      tap((settings) => this.applyUserSettings(settings)),
-      switchMap(() =>
-        this.api.getAiAvailable().pipe(
-          tap((result) => this.applyAiAvailable(result)),
-          catchError(() => {
-            this.applyAiAvailable({ aiAvailable: false });
-            return of({ aiAvailable: false });
-          })
-        )
-      ),
+  public preloadUserSettings(reload = false): Observable<void> {
+    return this.ensureUserSettingsLoaded(reload).pipe(
+      switchMap(() => this.api.getAiAvailable().pipe(catchError(() => of({ aiAvailable: false })))),
+      tap(({ aiAvailable }) => this.mainState.setState('aiAvailable', aiAvailable)),
       switchMap(() => {
         if (this.sharesState.state.mutating()) return of(void 0);
         const requestId = this.sharesState.state.requestId() + 1;
@@ -90,15 +81,16 @@ export class SettingsService {
 
   private applyUserSettings(settings: UserSettingsApiResponseModel): void {
     const theme = parseAllowedValue(settings.theme ?? null, THEMES);
-    if (theme) this.themeState.setState('theme', theme);
+    this.themeState.setState('theme', theme ?? initialThemeState.theme);
 
-    if (typeof settings.animatedBackground === 'boolean') {
-      this.mainState.setState('animatedBackground', settings.animatedBackground);
-    }
-    this.mainState.setState('backgroundAnimation', settings.backgroundAnimation ?? true);
+    this.mainState.setState('animatedBackground', settings.animatedBackground ?? initialMainState.animatedBackground);
+    this.mainState.setState(
+      'backgroundAnimation',
+      settings.backgroundAnimation ?? initialMainState.backgroundAnimation
+    );
 
-    const language = parseAllowedValue(settings.language ?? null, LANGUAGES);
-    if (language) {
+    const language = parseAllowedValue(settings.language ?? null, LANGUAGES) ?? initialMainState.language;
+    if (language !== this.mainState.state.language()) {
       this.mainState.setState('language', language);
       this.ngxSignalTranslate.setLanguage(language);
     }
@@ -106,12 +98,10 @@ export class SettingsService {
     this.persistedDefaultCollectionOwners = settings.defaultCollectionOwners ?? [];
     this.mainState.setState('defaultCollectionOwners', this.persistedDefaultCollectionOwners);
 
-    if (settings.collectionListDisplayPreferences) {
-      this.mainState.setState(
-        'collectionListDisplayPreferences',
-        this.normalizeCollectionListDisplayPreferences(settings.collectionListDisplayPreferences)
-      );
-    }
+    this.mainState.setState(
+      'collectionListDisplayPreferences',
+      this.normalizeCollectionListDisplayPreferences(settings.collectionListDisplayPreferences ?? {})
+    );
 
     const collectionFeaturePreferences =
       parseCollectionFeaturePreferences(settings.collectionFeaturePreferences) ??
@@ -141,10 +131,6 @@ export class SettingsService {
     };
   }
 
-  private applyAiAvailable(result: { aiAvailable: boolean }): void {
-    this.mainState.setState('aiAvailable', result.aiAvailable);
-  }
-
   public storeFormData(formData: SettingsModel): void {
     const previousSensitiveDataStorage = this.mainState.state.sensitiveDataStorage();
     this.mainState.setState('sensitiveDataStorage', formData.sensitiveDataStorage);
@@ -166,111 +152,68 @@ export class SettingsService {
     }
     this.ngxSignalTranslate.setLanguage(formData.language);
 
-    const userSettings: UserSettingsApiRequestModel = {
+    this.saveSettings({
       theme: formData.theme,
       animatedBackground: formData.animatedBackground,
       backgroundAnimation: formData.backgroundAnimation,
       language: formData.language,
-    };
+    });
+  }
 
-    this.sharedApi
-      .updateUserSettings(userSettings)
+  private saveSettings(userSettings: UserSettingsApiRequestModel): void {
+    this.writes
+      .run(() => this.sharedApi.updateUserSettings(userSettings))
       .pipe(
-        tap(() => this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SettingsSaved'))),
-        map(() => void 0),
+        tap(() => this.notifySaved()),
         catchError(() => EMPTY),
         takeUntilDestroyed(this.destroyRef)
       )
       .subscribe();
+  }
+
+  private notifySaved(): void {
+    this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SettingsSaved'));
   }
 
   public storeDefaultCollectionOwners(
     defaultCollectionOwners: UserSettingsApiRequestModel['defaultCollectionOwners']
   ): void {
-    const normalizedDefaults = defaultCollectionOwners ?? [];
-    for (const ownerDefault of normalizedDefaults) {
-      this.removedDefaultOwnerShareCodes.delete(ownerDefault.ownerUserShareCode);
-    }
-    this.mainState.setState('defaultCollectionOwners', normalizedDefaults);
-    this.defaultCollectionOwnersQueue.push({
-      defaults: normalizedDefaults,
-      ownerRevisions: new Map(
-        normalizedDefaults.map((ownerDefault) => [
-          ownerDefault.ownerUserShareCode,
-          this.defaultOwnerRevisions.get(ownerDefault.ownerUserShareCode) ?? 0,
-        ])
-      ),
-    });
-    this.saveNextDefaultCollectionOwners();
-  }
-
-  public removeDefaultCollectionOwner(ownerUserShareCode: string): void {
-    this.removedDefaultOwnerShareCodes.add(ownerUserShareCode);
-    this.defaultOwnerRevisions.set(ownerUserShareCode, (this.defaultOwnerRevisions.get(ownerUserShareCode) ?? 0) + 1);
-    this.persistedDefaultCollectionOwners = this.persistedDefaultCollectionOwners.filter(
-      (ownerDefault) => ownerDefault.ownerUserShareCode !== ownerUserShareCode
-    );
-    this.mainState.setState(
-      'defaultCollectionOwners',
-      this.mainState.state
-        .defaultCollectionOwners()
-        .filter((ownerDefault) => ownerDefault.ownerUserShareCode !== ownerUserShareCode)
-    );
-  }
-
-  private saveNextDefaultCollectionOwners(): void {
-    if (this.defaultCollectionOwnersSaveInProgress) return;
-
-    const queuedUpdate = this.defaultCollectionOwnersQueue.shift();
-    if (!queuedUpdate) return;
-    const defaults = queuedUpdate.defaults.filter(
-      (ownerDefault) => !this.removedDefaultOwnerShareCodes.has(ownerDefault.ownerUserShareCode)
-    );
-    this.defaultCollectionOwnersSaveInProgress = true;
-    let acknowledged = false;
-    const acknowledge = (): void => {
-      if (acknowledged) return;
-      acknowledged = true;
-      this.persistedDefaultCollectionOwners = defaults.filter(
-        (ownerDefault) =>
-          !this.removedDefaultOwnerShareCodes.has(ownerDefault.ownerUserShareCode) &&
-          queuedUpdate.ownerRevisions.get(ownerDefault.ownerUserShareCode) ===
-            (this.defaultOwnerRevisions.get(ownerDefault.ownerUserShareCode) ?? 0)
-      );
-      this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SettingsSaved'));
-    };
-
-    this.sharedApi
-      .updateUserSettings({ defaultCollectionOwners: defaults })
+    const defaults = defaultCollectionOwners ?? [];
+    this.mainState.setState('defaultCollectionOwners', defaults);
+    this.ownerQueue.push(defaults);
+    this.writes
+      .run(() => this.sharedApi.updateUserSettings({ defaultCollectionOwners: this.ownerQueue[0] }))
       .pipe(
-        tap({ next: acknowledge, complete: acknowledge }),
+        tap({
+          complete: () => {
+            this.persistedDefaultCollectionOwners = this.ownerQueue[0];
+            this.notifySaved();
+          },
+        }),
         catchError(() => {
-          if (!this.defaultCollectionOwnersQueue.length) {
+          if (this.ownerQueue.length === 1) {
             this.mainState.setState('defaultCollectionOwners', this.persistedDefaultCollectionOwners);
           }
           return EMPTY;
         }),
-        finalize(() => {
-          this.defaultCollectionOwnersSaveInProgress = false;
-          this.saveNextDefaultCollectionOwners();
-        }),
+        finalize(() => this.ownerQueue.shift()),
         takeUntilDestroyed(this.destroyRef)
       )
       .subscribe();
   }
 
+  public removeDefaultCollectionOwner(ownerUserShareCode: string): void {
+    const withoutOwner = (defaults: CollectionOwnerDefaultModel[]) =>
+      defaults.filter((ownerDefault) => ownerDefault.ownerUserShareCode !== ownerUserShareCode);
+    // Include the in-flight snapshot so its acknowledgement cannot restore a revoked default.
+    this.ownerQueue = this.ownerQueue.map(withoutOwner);
+    this.persistedDefaultCollectionOwners = withoutOwner(this.persistedDefaultCollectionOwners);
+    this.mainState.setState('defaultCollectionOwners', withoutOwner(this.mainState.state.defaultCollectionOwners()));
+  }
+
   public storeCollectionListDisplayPreferences(preferences: CollectionListDisplayPreferencesModel): void {
     this.mainState.setState('collectionListDisplayPreferences', preferences);
-
-    this.sharedApi
-      .updateUserSettings({ collectionListDisplayPreferences: preferences })
-      .pipe(
-        tap(() => this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SettingsSaved'))),
-        map(() => void 0),
-        catchError(() => EMPTY),
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe();
+    this.saveSettings({ collectionListDisplayPreferences: preferences });
   }
 
   public storeCollectionFeaturePreferences(preferences: CollectionFeaturePreferencesModel): void {
@@ -278,29 +221,7 @@ export class SettingsService {
     this.mainState.setState('collectionFeaturePreferences', normalized);
     this.cacheCollectionFeaturePreferences(normalized);
 
-    this.collectionFeaturePreferencesQueue.push(normalized);
-    this.saveNextCollectionFeaturePreferences();
-  }
-
-  private saveNextCollectionFeaturePreferences(): void {
-    if (this.collectionFeaturePreferencesSaveInProgress) return;
-
-    const preferences = this.collectionFeaturePreferencesQueue.shift();
-    if (!preferences) return;
-
-    this.collectionFeaturePreferencesSaveInProgress = true;
-    this.sharedApi
-      .updateUserSettings({ collectionFeaturePreferences: preferences })
-      .pipe(
-        tap(() => this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.SettingsSaved'))),
-        catchError(() => EMPTY),
-        finalize(() => {
-          this.collectionFeaturePreferencesSaveInProgress = false;
-          this.saveNextCollectionFeaturePreferences();
-        }),
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe();
+    this.saveSettings({ collectionFeaturePreferences: normalized });
   }
 
   private cacheCollectionFeaturePreferences(preferences: CollectionFeaturePreferencesModel): void {

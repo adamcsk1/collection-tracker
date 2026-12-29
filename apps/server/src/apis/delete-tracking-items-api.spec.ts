@@ -81,6 +81,24 @@ describe('delete-tracking-items-api', () => {
     expect(db.prepare('SELECT 1 FROM series_tracking_seasons WHERE item_id = ?').get(retainedItemId)).toEqual({ 1: 1 });
   });
 
+  it.each([
+    { contentType: 'series' },
+    { contentType: '' },
+    { contentType: 'movie' },
+    { contentType: ['series', 'series'] },
+    { type: 'series' },
+  ])('rejects invalid scope %j rather than deleting everything', async (query) => {
+    insertUser('user');
+    const itemId = insertItem('user', 'series');
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user', query }, response);
+    const { register } = await import('./delete-tracking-items-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(getDatabase().prepare('SELECT id FROM collection_items').pluck().all()).toEqual([itemId]);
+  });
+
   it('returns zero when the current user has no tracking items', async () => {
     insertUser('user');
 

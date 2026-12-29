@@ -1,5 +1,6 @@
 import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
+import { trackerHash } from '../../test/mocks/tracker-hash-mock';
 import { getDatabase } from '../core/database/database';
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { insertShare } from '../../test/mocks/share-mock';
@@ -52,7 +53,11 @@ describe('get-watching-completed-episodes-api', () => {
     register(app);
 
     await handlerPromise();
-    expect(response.send).toHaveBeenCalledWith({ completedEpisodes: [], lastCompletedEpisode: null });
+    expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: trackerHash() }),
+      completedEpisodes: [],
+      lastCompletedEpisode: null,
+    });
   });
 
   it('returns watched episodes and last watched episode', async () => {
@@ -75,6 +80,7 @@ describe('get-watching-completed-episodes-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: trackerHash() }),
       completedEpisodes: [
         { season: 1, episode: 2 },
         { season: 2, episode: 5 },
@@ -113,6 +119,7 @@ describe('get-watching-completed-episodes-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: trackerHash('tt-series', 'owner') }),
       completedEpisodes: [{ season: 3, episode: 4 }],
       lastCompletedEpisode: { season: 3, episode: 4 },
     });
@@ -180,6 +187,7 @@ describe('get-watching-completed-episodes-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: expect.any(String) }),
       completedEpisodes: [{ season: 1, episode: 2 }],
       lastCompletedEpisode: { season: 1, episode: 2 },
     });

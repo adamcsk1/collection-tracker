@@ -24,6 +24,14 @@ describe('get-collection-item-shares-api', () => {
     vi.clearAllMocks();
   });
 
+  it('rejects invalid Open Library identities', async () => {
+    const response = await invokeGet({
+      usernameHash: 'owner',
+      params: { externalIdentitySource: 'openlibrary', externalIdentityId: 'OL123' },
+    });
+    expect(response.code).toHaveBeenCalledWith(400);
+  });
+
   it('returns all outgoing relationships and item-specific read state', async () => {
     insertShareTestUser(getDatabase(), 'owner');
     insertShareTestUser(getDatabase(), 'broad');

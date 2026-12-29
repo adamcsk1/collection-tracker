@@ -83,6 +83,23 @@ describe('tracking-movie-repository', () => {
     const copied = copyLibraryMovieToCompleted(getDatabase(), 'user', sourceOwner, 'tt1234567');
     expect(copied?.plannedYear).toBe(sourceOwner === 'user' ? 2026 : undefined);
   });
+  it('does not complete a series found via a shared movie alias or count it as changed', () => {
+    insertUser('user');
+    insertUser('owner');
+    insertItem('owner', 'tt1234567', [], 'library', { externalItemId: 'movie', canonicalItemId: 'omdb:movie' });
+    const trackerId = insertItem('user', 'tt1234567', [], 'tracking', {
+      externalItemId: 'series',
+      contentType: 'series',
+    });
+    const db = getDatabase();
+    db.prepare('UPDATE collection_item_tracker_state SET completed_at = NULL WHERE item_id = ?').run(trackerId);
+    expect(copyLibraryMovieToCompleted(db, 'user', 'owner', 'tt1234567')).toBeNull();
+    expect(markAllMoviesAsCompleted(db, 'user', 'owner')).toBe(0);
+    expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').all()).toEqual([
+      { completed_at: null },
+    ]);
+  });
+
   it('copies an own library movie to tracking', () => {
     insertUser('user');
     insertItem('user', 'tt-1', ['#movie', '#action']);
@@ -128,7 +145,7 @@ describe('tracking-movie-repository', () => {
     expect(count.count).toBe(1);
   });
 
-  it('returns existing tracker item by provider identity when legacy IMDb IDs differ', () => {
+  it('rejects a matching provider identity with two saved canonical IDs', () => {
     insertUser('user');
     insertItem('user', 'tt-library', ['#movie'], 'library', { externalItemId: 'provider-movie-1' });
     insertItem('user', 'tt-tracker', ['#movie'], 'tracking', { externalItemId: 'provider-movie-1' });
@@ -136,7 +153,9 @@ describe('tracking-movie-repository', () => {
 
     const result = copyLibraryMovieToCompleted(db, 'user', 'user', 'tt-library');
 
-    expect(result).toEqual(expect.objectContaining({ IMDbId: 'tt-tracker', listType: 'tracking' }));
+    expect(result).toBeNull();
+    expect(markAllMoviesAsUncompleted(db, 'user')).toBe(0);
+    expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBeTruthy();
     const count = db
       .prepare(
         'SELECT COUNT(*) as count FROM collection_items WHERE username_hash = ? AND external_provider = ? AND external_item_id = ? AND list_type = ?'
@@ -255,6 +274,16 @@ describe('tracking-movie-repository', () => {
     ).toBeUndefined();
   });
 
+  it('does not prune an unfinished movie when clearing completion by identity', () => {
+    insertUser('user');
+    const itemId = insertItem('user', 'tt-1', [], 'tracking');
+    const database = getDatabase();
+    database.prepare('UPDATE collection_item_tracker_state SET completed_at = NULL WHERE item_id = ?').run(itemId);
+
+    expect(deleteCompletedItemByExternalId(database, 'user', 'omdb', 'tt-1')).toBe(false);
+    expect(database.prepare('SELECT id FROM collection_items WHERE id = ?').get(itemId)).toEqual({ id: itemId });
+  });
+
   it('deleteCompletedItemByExternalId leaves book tracking untouched', () => {
     insertUser('user');
     const trackerItemId = insertItem('user', null, [], 'tracking', {
@@ -294,28 +323,37 @@ describe('tracking-movie-repository', () => {
     expect(result).toBe(false);
   });
 
-  it('deleteAllCompletedItems removes all current user tracker items', () => {
+  it('deleteAllCompletedItems removes only completed tracking movies and their unreferenced identities', () => {
     insertUser('user');
     insertItem('user', 'tt-1', ['#movie'], 'tracking');
     insertItem('user', 'tt-2', ['#movie'], 'tracking');
     insertItem('user', 'tt-3', ['#movie'], 'library');
+    const unfinished = insertItem('user', 'tt-4', [], 'tracking');
+    insertItem('user', 'tt-5', [], 'tracking', { contentType: 'series' });
     const db = getDatabase();
+    db.prepare('UPDATE collection_item_tracker_state SET completed_at = NULL WHERE item_id = ?').run(unfinished);
 
     const changedCount = deleteAllCompletedItems(db, 'user');
 
     expect(changedCount).toBe(2);
     const rows = db
-      .prepare('SELECT external_item_id FROM collection_items WHERE username_hash = ? AND list_type = ?')
+      .prepare(
+        'SELECT external_item_id FROM collection_items WHERE username_hash = ? AND list_type = ? ORDER BY external_item_id'
+      )
       .all('user', 'tracking') as { external_item_id: string }[];
-    expect(rows).toEqual([]);
-    expect(db.prepare('SELECT COUNT(*) AS count FROM collection_item_tracker_state').get()).toEqual({ count: 0 });
+    expect(rows).toEqual([{ external_item_id: 'tt-4' }, { external_item_id: 'tt-5' }]);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM collection_item_tracker_state').get()).toEqual({ count: 2 });
     expect(
       db
         .prepare(
           'SELECT canonical_item_id FROM external_item_identities WHERE username_hash = ? ORDER BY canonical_item_id'
         )
         .all('user')
-    ).toEqual([{ canonical_item_id: 'imdb:tt-3' }]);
+    ).toEqual([
+      { canonical_item_id: 'imdb:tt-3' },
+      { canonical_item_id: 'imdb:tt-4' },
+      { canonical_item_id: 'imdb:tt-5' },
+    ]);
   });
 
   it('markAllMoviesAsCompleted copies uncompleted library movies to tracker', () => {
@@ -340,7 +378,28 @@ describe('tracking-movie-repository', () => {
     expect(tracker?.completed_at).toEqual(expect.any(String));
   });
 
-  it('markAllMoviesAsCompleted skips items already in tracker', () => {
+  it('completes unfinished movie twins in place, including missing state, but skips a series with the same ID', () => {
+    insertUser('user');
+    const db = getDatabase();
+    for (const identity of ['unfinished', 'missing', 'series']) insertItem('user', identity, []);
+    const unfinished = insertItem('user', 'unfinished', [], 'tracking');
+    const missing = insertItem('user', 'missing', [], 'tracking');
+    const series = insertItem('user', 'series', [], 'tracking', { contentType: 'series' });
+    db.prepare('UPDATE collection_item_tracker_state SET completed_at = NULL').run();
+    db.prepare('DELETE FROM collection_item_tracker_state WHERE item_id = ?').run(missing);
+
+    expect(markAllMoviesAsCompleted(db, 'user')).toBe(2);
+    expect(markAllMoviesAsCompleted(db, 'user')).toBe(0);
+    expect(
+      db.prepare('SELECT item_id, completed_at FROM collection_item_tracker_state ORDER BY item_id').all()
+    ).toEqual([
+      { item_id: unfinished, completed_at: expect.any(String) },
+      { item_id: missing, completed_at: expect.any(String) },
+      { item_id: series, completed_at: null },
+    ]);
+  });
+
+  it('markAllMoviesAsCompleted skips already completed items', () => {
     insertUser('user');
     insertItem('user', 'tt-1', ['#movie']);
     insertItem('user', 'tt-1', ['#movie'], 'tracking');
@@ -351,7 +410,7 @@ describe('tracking-movie-repository', () => {
     expect(changedCount).toBe(0);
   });
 
-  it('markAllMoviesAsCompleted skips items already in tracker by canonical identity', () => {
+  it('markAllMoviesAsCompleted skips already completed items by canonical identity', () => {
     insertUser('user');
     insertItem('user', 'tt-library', ['#movie'], 'library', {
       externalProvider: 'omdb',
@@ -431,6 +490,24 @@ describe('tracking-movie-repository', () => {
         .prepare("SELECT external_item_id FROM collection_items WHERE list_type = 'tracking' ORDER BY external_item_id")
         .all()
     ).toEqual([{ external_item_id: 'tt-1' }, { external_item_id: 'tt-3' }]);
+  });
+
+  it('removes a shared movie alias only for a matching movie source', () => {
+    insertUser('user');
+    insertUser('owner');
+    const movieId = insertItem('owner', 'tt1234567', [], 'library', {
+      externalItemId: 'original',
+      canonicalItemId: 'omdb:original',
+    });
+    const seriesId = insertItem('owner', 'tt1234568', [], 'library', { contentType: 'series' });
+    insertItem('user', 'tt1234567', [], 'tracking', { externalItemId: 'local' });
+    insertItem('user', 'tt1234568', [], 'tracking');
+    const db = getDatabase();
+    expect(markAllMoviesAsUncompleted(db, 'user', 'owner', [seriesId])).toBe(0);
+    expect(markAllMoviesAsUncompleted(db, 'user', 'owner', [movieId])).toBe(1);
+    expect(
+      db.prepare("SELECT external_item_id FROM collection_items WHERE list_type = 'tracking'").pluck().all()
+    ).toEqual(['tt1234568']);
   });
 
   it('markAllMoviesAsUncompleted deletes tracker copies matching own library', () => {

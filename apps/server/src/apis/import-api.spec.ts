@@ -1,5 +1,6 @@
 import { mockResponse } from '../../test/mocks/response-mock';
 import { API_PREFIX } from '@shared/constants/api-const';
+import { MAX_EPISODE_TITLE_LENGTH } from '@shared/constants/tracking-const';
 import { getDatabase } from '../core/database/database';
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,13 +11,12 @@ import {
   MAX_FULL_IMPORT_COLLECTION_ITEMS,
   MAX_FULL_IMPORT_COLOR_LENGTH,
   MAX_FULL_IMPORT_COMPLETED_EPISODES,
-  MAX_FULL_IMPORT_EPISODE_TITLE_LENGTH,
   MAX_FULL_IMPORT_EPISODE_TITLES,
   MAX_FULL_IMPORT_EXTERNAL_IDENTITY_ID_LENGTH,
   MAX_FULL_IMPORT_GENRE_LENGTH,
   MAX_FULL_IMPORT_HASH_LENGTH,
   MAX_FULL_IMPORT_IMAGE_LENGTH,
-  MAX_FULL_IMPORT_ITEM_EXTERNAL_IDENTITIES,
+  MAX_FULL_IMPORT_EXTERNAL_IDENTITIES,
   MAX_FULL_IMPORT_ITEM_GENRES,
   MAX_FULL_IMPORT_ITEM_TAGS,
   MAX_FULL_IMPORT_PLOT_LENGTH,
@@ -25,11 +25,12 @@ import {
   MAX_FULL_IMPORT_TAG_LENGTH,
   MAX_FULL_IMPORT_TAG_CONFIGS,
   MAX_FULL_IMPORT_TITLE_LENGTH,
+  MAX_FULL_IMPORT_TITLE_LOWER_LENGTH,
   MAX_FULL_IMPORT_TRACKING_KEY_LENGTH,
   MAX_FULL_IMPORT_TRACKING_ENTRIES,
   MAX_FULL_IMPORT_TRACKING_SEASONS,
   MAX_FULL_IMPORT_YEAR_LENGTH,
-} from './import-api-const';
+} from '../core/utils/collection-limits-const';
 
 const IMPORT_PATH = `${API_PREFIX}/users/me/imports`;
 const COLLECTION_ITEMS_IMPORT_PATH = `${API_PREFIX}/collection-items/imports`;
@@ -156,16 +157,13 @@ const fullImportLimitCases: Array<{
     }),
   },
   {
-    name: 'external identities per item',
-    limit: MAX_FULL_IMPORT_ITEM_EXTERNAL_IDENTITIES,
+    name: 'external identities across all items',
+    limit: MAX_FULL_IMPORT_EXTERNAL_IDENTITIES,
     buildBody: (count) => ({
       ...buildImportBody(),
       collectionItems: [
-        {
-          ...item,
-          externalIds: Array.from({ length: count }, (_value, index) => ({ source: 'imdb', id: `tt${index}` })),
-        },
-        item,
+        { ...item, externalIds: Array(count - 1).fill({ source: 'imdb', id: item.IMDbId }) },
+        { ...item, externalIds: [{ source: 'imdb', id: item.IMDbId }] },
       ],
     }),
   },
@@ -343,7 +341,7 @@ const fullImportStringLimitCases: Array<{
   },
   {
     name: 'cached item title',
-    limit: MAX_FULL_IMPORT_TITLE_LENGTH,
+    limit: MAX_FULL_IMPORT_TITLE_LOWER_LENGTH,
     buildBody: (value) => ({
       ...buildImportBody(),
       collectionItems: [
@@ -394,7 +392,7 @@ const fullImportStringLimitCases: Array<{
   },
   {
     name: 'episode title',
-    limit: MAX_FULL_IMPORT_EPISODE_TITLE_LENGTH,
+    limit: MAX_EPISODE_TITLE_LENGTH,
     buildBody: (value) => ({
       ...buildImportBody(),
       collectionItems: [watchingItem, watchingItem],
@@ -421,6 +419,84 @@ const insertUser = (usernameHash = 'user') => {
 };
 
 describe('import-api', () => {
+  it('keeps newest-first backup order when assigning fresh timestamps and IDs', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    (await import('./import-api')).register(app);
+    const ids = ['tt0000003', 'tt0000002', 'tt0000001'];
+    const collectionItems = ids.map((externalItemId) => ({ ...item, externalItemId, IMDbId: externalItemId }));
+    const response = mockResponse();
+    await getPostHandler(app, IMPORT_PATH)!(
+      { usernameHash: 'user', body: { ...buildImportBody(), collectionItems } },
+      response
+    );
+    expect(response.send).toHaveBeenCalledWith(expect.objectContaining({ importedCollectionItems: 3 }));
+    expect(
+      getDatabase()
+        .prepare('SELECT external_item_id FROM collection_items ORDER BY created_at DESC, id DESC')
+        .pluck()
+        .all()
+    ).toEqual(ids);
+  });
+
+  it('imports a tracking key containing 512 percent-encoded three-byte characters', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    const { register } = await import('./import-api');
+    register(app);
+    const response = mockResponse();
+    const externalItemId = '日'.repeat(512);
+    const body = {
+      ...buildImportBody(),
+      collectionItems: [{ ...watchingItem, externalItemId }],
+      trackingData: {
+        [`omdb/${encodeURIComponent(externalItemId)}`]: {
+          seasons: [{ season: 1, episodes: 3 }],
+          completedEpisodes: [{ season: 1, episode: 3 }],
+        },
+      },
+    };
+    await getPostHandler(app, IMPORT_PATH)!({ usernameHash: 'user', body }, response);
+    expect(response.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        importedTrackingSeasons: 1,
+        importedTrackingCompletedEpisodes: 1,
+      })
+    );
+  });
+
+  it('restores a full-length Unicode episode title and rejects one extra code point without replacing it', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    (await import('./import-api')).register(app);
+    const handler = getPostHandler(app, IMPORT_PATH)!;
+    const restore = async (title: string) => {
+      const body = {
+        ...buildImportBody(),
+        collectionItems: [watchingItem],
+        trackingData: {
+          'omdb/tt0000002': {
+            seasons: [{ season: 1, episodes: 2, titles: ['', title] }],
+            completedEpisodes: [{ season: 1, episode: 2 }],
+          },
+        },
+      };
+      const response = mockResponse();
+      await handler({ usernameHash: 'user', body }, response);
+      return response;
+    };
+    const title = '📺'.repeat(MAX_EPISODE_TITLE_LENGTH);
+    expect((await restore(title)).send).toHaveBeenCalledWith(
+      expect.objectContaining({ importedTrackingSeasons: 1, importedTrackingCompletedEpisodes: 1 })
+    );
+    expect((await restore(`${title}x`)).code).toHaveBeenCalledWith(413);
+    const db = getDatabase();
+    expect(db.prepare('SELECT episode_titles FROM series_tracking_seasons').pluck().get()).toBe(
+      JSON.stringify(['', title])
+    );
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([2]);
+  });
+
   it('retains planned years during full import and rejects invalid years before deleting data', async () => {
     insertUser();
     const app = buildRouteApp();
@@ -446,6 +522,7 @@ describe('import-api', () => {
   });
   afterEach(() => {
     delete process.env.OMDB_API_KEY;
+    vi.doUnmock('@shared/constants/api-const');
     vi.unstubAllGlobals();
     vi.resetModules();
     vi.clearAllMocks();
@@ -834,6 +911,128 @@ describe('import-api', () => {
     expect(response.code).toHaveBeenCalledWith(400);
   });
 
+  it.each([
+    [{ ...item, externalItemId: 'catalog//123' }],
+    [{ ...item, externalIds: [{ source: 'isbn', id: '9780306406158' }] }],
+    [{ ...item, externalIds: [{ source: 'openlibrary', id: 'bad//id' }] }],
+    [{ ...item, externalIds: [{ source: 'musicbrainz', id: 'legacy//123' }] }],
+    [{ ...item, externalIds: [{ source: 'imdb', id: '' }] }],
+    [item, { ...watchedItem, externalIds: [{ source: 'omdb', id: item.externalItemId }] }],
+  ])(
+    'rejects unsafe IDs and conflicting cross-list aliases before replacing saved data (%#)',
+    async (...collectionItems) => {
+      insertUser();
+      const app = buildRouteApp();
+      const { register } = await import('./import-api');
+      register(app);
+      const handler = getPostHandler(app, IMPORT_PATH)!;
+      await handler(
+        { usernameHash: 'user', body: { ...buildImportBody(), collectionItems: [watchingItem] } },
+        mockResponse()
+      );
+      const response = mockResponse();
+      await handler({ usernameHash: 'user', body: { ...buildImportBody(), collectionItems } }, response);
+      expect(response.code).toHaveBeenCalledWith(400);
+      expect(getDatabase().prepare('SELECT external_item_id FROM collection_items').pluck().all()).toEqual([
+        watchingItem.externalItemId,
+      ]);
+    }
+  );
+
+  it('rejects a normalized export over budget before replacing any saved data', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    (await import('./import-api')).register(app);
+    const handler = getPostHandler(app, IMPORT_PATH)!;
+    await handler(
+      { usernameHash: 'user', body: { ...buildImportBody(), collectionItems: [watchingItem] } },
+      mockResponse()
+    );
+    let counter = 0;
+    const collectionItems = ['first', 'second'].flatMap((externalItemId) =>
+      ['library', 'up-next', 'wishlist', 'tracking'].map((listType) => ({
+        ...item,
+        IMDbId: undefined,
+        listType,
+        externalItemId,
+        canonicalItemId: `omdb:${externalItemId}`,
+        externalIds: Array.from({ length: 3125 }, () => ({ source: 'omdb', id: `tt${++counter}` })),
+      }))
+    );
+    const response = mockResponse();
+    await handler({ usernameHash: 'user', body: { ...buildImportBody(), collectionItems } }, response);
+    expect(response.code).toHaveBeenCalledWith(413);
+    expect(getDatabase().prepare('SELECT external_item_id FROM collection_items').pluck().all()).toEqual([
+      watchingItem.externalItemId,
+    ]);
+  });
+
+  it('rolls back replacement when aliases fit but the full normalized UTF-8 backup does not', async () => {
+    vi.doMock('@shared/constants/api-const', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('@shared/constants/api-const')>()),
+      MAX_API_BODY_BYTES: 2048,
+    }));
+    insertUser();
+    const app = buildRouteApp();
+    (await import('./import-api')).register(app);
+    const handler = getPostHandler(app, IMPORT_PATH)!;
+    const initial = { ...buildImportBody(), collectionItems: [watchingItem], tagManagement: [tagConfig] };
+    const saved = mockResponse();
+    await handler({ usernameHash: 'user', body: initial }, saved);
+    expect(saved.send).toHaveBeenCalledWith(expect.objectContaining({ importedCollectionItems: 1 }));
+    const db = getDatabase();
+    const snapshot = () => ({
+      items: db.prepare('SELECT * FROM collection_items').all(),
+      tags: db.prepare('SELECT * FROM tag_configs').all(),
+      trackers: db.prepare('SELECT * FROM collection_item_tracker_state').all(),
+    });
+    const before = snapshot();
+    const collectionItems = ['library', 'up-next'].map((listType) => ({
+      ...item,
+      listType,
+      externalIds: [{ source: 'omdb', id: listType + '日'.repeat(110) }],
+    }));
+    const body = { ...buildImportBody(), collectionItems };
+    expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThan(2048);
+    const response = mockResponse();
+    await handler({ usernameHash: 'user', body }, response);
+    expect(response.code).toHaveBeenCalledWith(413);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('counts text fields in Unicode code points when restoring a full backup', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    (await import('./import-api')).register(app);
+    const response = mockResponse();
+    const title = '📺'.repeat(1024);
+    const tag = '📺'.repeat(256);
+    const body = {
+      ...buildImportBody(),
+      collectionItems: [{ ...item, title, tags: [tag], genre: [tag] }],
+      tagManagement: [{ ...tagConfig, tag, color: '🎨'.repeat(64) }],
+    };
+    await getPostHandler(app, IMPORT_PATH)!({ usernameHash: 'user', body }, response);
+    expect(response.send).toHaveBeenCalledWith(
+      expect.objectContaining({ importedCollectionItems: 1, importedTagManagement: 1 })
+    );
+    expect(getDatabase().prepare('SELECT title FROM collection_items').pluck().get()).toBe(title);
+    expect(getDatabase().prepare('SELECT tag FROM tag_configs').pluck().get()).toBe(tag);
+  });
+
+  it('rejects a normalized alias that would be too long to restore', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    (await import('./import-api')).register(app);
+    const response = mockResponse();
+    const body = {
+      ...buildImportBody(),
+      collectionItems: [{ ...item, externalIds: [{ source: 'imdb', id: 'İ'.repeat(512) }] }],
+    };
+    await getPostHandler(app, IMPORT_PATH)!({ usernameHash: 'user', body }, response);
+    expect(response.code).toHaveBeenCalledWith(413);
+  });
+
   it('returns 400 for duplicate imported external identity aliases in the same list', async () => {
     insertUser('user');
     const response = mockResponse();
@@ -890,7 +1089,10 @@ describe('import-api', () => {
             externalProvider: 'omdb',
             externalItemId: 'provider-a',
             canonicalItemId: 'omdb:provider-a',
-            externalIds: [{ source: 'omdb', id: 'provider-current' }],
+            externalIds: [
+              { source: 'omdb', id: 'provider-current' },
+              { source: 'imdb', id: 'tt0000001' },
+            ],
           },
         ],
         tagManagement: [],
@@ -908,6 +1110,9 @@ describe('import-api', () => {
     expect(
       getDatabase().prepare('SELECT canonical_item_id FROM collection_items WHERE username_hash = ?').get('user')
     ).toEqual({ canonical_item_id: 'omdb:provider-a' });
+    expect(
+      getDatabase().prepare('SELECT DISTINCT canonical_item_id FROM external_item_identities').pluck().all()
+    ).toEqual(['omdb:provider-a']);
     expect(
       getDatabase()
         .prepare(
@@ -1008,6 +1213,68 @@ describe('import-api', () => {
       expect(response.code).toHaveBeenCalledWith(400);
     }
   );
+
+  it('keeps imported non-series completion dates and explicit unfinished status at full progress', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    const { register } = await import('./import-api');
+    register(app);
+    const completedAt = '2025-03-16 12:00:00';
+    const collectionItems = [
+      { ...watchedItem, watchedAt: completedAt },
+      {
+        ...watchedItem,
+        IMDbId: undefined,
+        externalProvider: 'openlibrary',
+        externalItemId: 'OL1W',
+        contentType: 'book',
+        progressCurrent: 100,
+        progressTotal: 100,
+      },
+      {
+        ...watchedItem,
+        IMDbId: undefined,
+        externalProvider: 'musicbrainz',
+        externalItemId: 'f509c5ff-ad54-4dde-b61e-24f750965835',
+        contentType: 'album',
+        watchedAt: completedAt,
+      },
+    ];
+    const response = mockResponse();
+    await getPostHandler(app, IMPORT_PATH)!(
+      { usernameHash: 'user', body: { ...buildImportBody(), collectionItems } },
+      response
+    );
+    expect(response.send).toHaveBeenCalledWith(expect.objectContaining({ importedCollectionItems: 3 }));
+    expect(
+      getDatabase()
+        .prepare(
+          `SELECT content_type, completed_at, progress_current, progress_total FROM collection_items
+        JOIN collection_item_tracker_state ON item_id = id ORDER BY content_type`
+        )
+        .all()
+    ).toEqual([
+      { content_type: 'album', completed_at: completedAt, progress_current: null, progress_total: null },
+      { content_type: 'book', completed_at: null, progress_current: 100, progress_total: 100 },
+      { content_type: 'movie', completed_at: completedAt, progress_current: null, progress_total: null },
+    ]);
+  });
+
+  it('rejects episode data for a non-series item before replacing data', async () => {
+    insertUser();
+    const app = buildRouteApp();
+    const { register } = await import('./import-api');
+    register(app);
+    const body = {
+      ...buildImportBody(),
+      collectionItems: [watchedItem],
+      trackingData: { 'omdb/tt0000004': { seasons: [{ season: 1, episodes: 1 }], completedEpisodes: [] } },
+    };
+    const response = mockResponse();
+    await getPostHandler(app, IMPORT_PATH)!({ usernameHash: 'user', body }, response);
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(getDatabase().prepare('SELECT id FROM collection_items').all()).toEqual([]);
+  });
 
   it('clears completion state for imported incomplete series even when a timestamp is present', async () => {
     insertUser('user');
@@ -1162,6 +1429,7 @@ describe('import-api', () => {
     ['current type', { progressCurrent: '1' }],
     ['current integer', { progressCurrent: 1.5 }],
     ['current range', { progressCurrent: -1 }],
+    ['current above total', { progressCurrent: 11, progressTotal: 10 }],
     ['total type', { progressTotal: '1' }],
     ['total integer', { progressTotal: 1.5 }],
     ['total range', { progressTotal: 0 }],

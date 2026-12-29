@@ -1,11 +1,10 @@
-import type { Page } from '@playwright/test';
 import { buildMusicBrainzItem, buildMusicBrainzSearchResult, buildMusicItem } from '../fixtures/musicbrainz';
 import { createCollectionPage } from '../page-objects/collection.po';
 import { createCommonPage } from '../page-objects/common.po';
 import { createMusicPage } from '../page-objects/music.po';
 import { createSettingsPage } from '../page-objects/settings.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
-import { expect, test } from '../support/test';
+import { expect, test, waitForApiResponse } from '../support/test';
 
 let collectionPage: ReturnType<typeof createCollectionPage>;
 let commonPage: ReturnType<typeof createCommonPage>;
@@ -18,9 +17,6 @@ test.beforeEach(async ({ page }) => {
   musicPage = createMusicPage(page);
   settingsPage = createSettingsPage(page);
 });
-
-const waitForApiResponse = (page: Page, method: string, urlPart: string) =>
-  page.waitForResponse((response) => response.request().method() === method && response.url().includes(urlPart));
 
 test.describe('Music', () => {
   test.beforeEach(async ({ autoLogin }) => {
@@ -99,7 +95,11 @@ test.describe('Music', () => {
       await expect(musicPage.getItemDialog()).toContainText('Artist One, Artist Two');
       await expect(musicPage.getItemDialogMbid()).toContainText(mbid);
 
-      const deleteAlbumResponsePromise = waitForApiResponse(page, 'DELETE', '/api/v1/collection-items/');
+      const deleteAlbumResponsePromise = waitForApiResponse(
+        page,
+        'DELETE',
+        `/api/v1/collection-items/musicbrainz/${encodeURIComponent(mbid)}`
+      );
       await musicPage.openItemActions();
       await musicPage.getItemDialogDeleteButton().click();
       await createMessageDialog(page).confirm(title);

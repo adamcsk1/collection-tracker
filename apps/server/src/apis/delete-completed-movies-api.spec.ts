@@ -36,12 +36,18 @@ describe('delete-completed-movies-api', () => {
     vi.clearAllMocks();
   });
 
-  it('deletes all current user tracking items', async () => {
+  it('deletes only completed movies belonging to the current user, retaining rows without tracker state', async () => {
     insertUser('user');
     insertUser('other-user');
-    insertItem('user', 'tt-1');
+    const completedItemId = insertItem('user', 'tt-1');
+    insertItem('user', 'tt-missing-state');
     insertItem('user', 'tt-library', 'library');
     const retainedItemId = insertItem('other-user', 'tt-other');
+    getDatabase()
+      .prepare(
+        'INSERT INTO collection_item_tracker_state (item_id, completed_at) VALUES (?, CURRENT_TIMESTAMP), (?, CURRENT_TIMESTAMP)'
+      )
+      .run(completedItemId, retainedItemId);
 
     const response = mockResponse();
     const request: any = { usernameHash: 'user' };
@@ -60,6 +66,7 @@ describe('delete-completed-movies-api', () => {
     expect(rows).toEqual([
       { username_hash: 'other-user', external_item_id: 'tt-other', list_type: 'tracking' },
       { username_hash: 'user', external_item_id: 'tt-library', list_type: 'library' },
+      { username_hash: 'user', external_item_id: 'tt-missing-state', list_type: 'tracking' },
     ]);
     expect(getDatabase().prepare('SELECT 1 FROM collection_items WHERE id = ?').get(retainedItemId)).toBeTruthy();
   });

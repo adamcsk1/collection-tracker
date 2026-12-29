@@ -20,6 +20,16 @@ The API base remains `/api/v1`, but the old endpoint paths were replaced without
 
 Collection pages use signed cursor pagination with a maximum limit of `100` and no exact total. Normal collection queries use SQLite keyset pagination ordered by `createdAt` or `alphabet` plus item `id`. Cursor tokens are HMAC-signed and bound to the viewer, filters, ordering, and matched identities. Matched AI results preserve in-memory rank order and store the last visible rank and item ID as the signed keyset boundary because rank is not a database sort key.
 
+Keep `GET /collection-items` (`searchItems`) and read-only `POST /collection-items/search` (`searchItemsByFilters`)
+in sync, including permissions, validation and signed cursors. The browser and MCP switch to POST above 8,000
+encoded URL characters. Use a flat JSON body up to 1 MiB with literal tag and genre arrays; `listFormat` is GET-only.
+Test pagination across both methods whenever search changes.
+
+Use the read-only `POST /collection-items/exists` (`itemExistsByIdentities`) for duplicate checks with aliases.
+It accepts a JSON array in `externalIds` and shares validation, owner scope and hash resolution with `GET /collection-items/exists`
+(`itemExists`). Keep long alias lists out of the request line. Image and rating refreshes snapshot original row IDs
+and versions before loading batches; never page through a changing collection by offset.
+
 Statistics separates personal My year activity from readable Collection composition, using HTML/CSS bars without Chart.js.
 `GET /collection-items/activity` aggregates optional planned years, saved completion dates and live progress. Collection
 search supports signed activity-year/status/month filters; personal activity excludes other owners. Planned years are
@@ -54,6 +64,7 @@ reviews existing metadata-provider matches and creates items through the normal 
 | `apps/health`            | Server health status dashboard                                |
 | `apps/login`             | Authentication UI (sign-in / sign-up)                         |
 | `apps/server`            | Fastify REST API                                              |
+| `apps/mcp`               | Local stdio MCP server for the Collection Tracker REST API    |
 | `apps/metadata-provider` | Built-in and replacement external metadata adapters           |
 | `apps/dev-proxy`         | Local dev gateway serving everything through `localhost:4200` |
 | `apps/collection-e2e`    | Playwright E2E tests                                          |
@@ -96,6 +107,8 @@ Cross-project imports must use a declared `@alias/*` path. Relative imports are 
 ```bash
 npm start               # Start all services in dev
 npm run build           # Production build
+npm run build:mcp       # Bundle the standalone stdio server
+npm run nx -- run mcp:test  # Build and exercise every MCP tool against a disposable API
 npm run lint:check      # ESLint check, including CSS via @eslint/css
 npm run lint            # ESLint fix
 npm run typecheck       # TypeScript check
@@ -115,6 +128,7 @@ cd android && ./gradlew assembleDebug      # Android debug APK build
 - Health: `http://localhost:4200/health/`
 - Login: `http://localhost:4200/login/`
 - API: `http://localhost:4200/api/v1/`
+- MCP: clients launch `node dist/apps/mcp/bootstrap.cjs` over stdio. `CT_API_URL` defaults to the development API.
 
 ## Working In This Codebase
 
@@ -127,7 +141,26 @@ When adding or removing apps, libraries, routes, build scripts, or runtime requi
 - `docs/README.md` - Documentation index
 - The relevant page in `docs/` - create one if the app or library has none yet
 
-When adding, removing, or changing any server API endpoint or its request/response shape, also update `apps/server/public/server-api.yaml`.
+## REST API and MCP parity
+
+Every REST API addition, removal, rename, or change to requests, responses, authentication, or side effects must keep
+`apps/server/public/server-api.yaml` and MCP in sync in the same change. The build generates one tool per unique
+`operationId`; renaming one is a breaking MCP change. Check tool schemas, HTTP mapping, credential handling, and
+read-only/destructive annotations. Update the real stdio cases in `apps/server/test/mcp-contract.spec.ts` and related
+documentation. Follow the [API change checklist](../docs/mcp.md#keeping-mcp-in-sync-with-the-rest-api) and run
+`npm run nx -- run mcp:test` and `npm run test` before merging.
+
+Use distinct routes and tools for narrower destructive actions. Older servers may ignore new query parameters.
+Cover mixed versions in the stdio tests and never fall back to a broader delete.
+For incompatible write semantics, update `WRITE_CONTRACT_VERSION`, the health header and OpenAPI media types together.
+Test both an incompatible health probe and a write that reaches an older backend after a successful probe.
+
+Write contract v4 uses `completeSeries=true` on `addTrackingItemByExternalId` to complete a library series in
+the same request. Never follow a copy with an unguarded completion. During metadata fetches, preserve season-only
+edits but reject individual completion or skip bulk completion after any intervening progress change or clear.
+Individual completion undo, manual season changes and completed-episode replacement require the reviewed tracker's
+`hash`. Use the `item.hash` returned with season and progress reads. Chain successful
+response hashes and stop on `409` until the user reviews current data. Do not retry stale drafts with a fresh hash.
 
 ## Testing
 

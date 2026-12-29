@@ -2,6 +2,8 @@
 
 OpenCode should use `.opencode/project-instructions.md` and `.opencode/review-instructions.md` as the source of truth for project rules and review rules.
 
+For every REST API change, follow the [REST API and MCP parity rule](.opencode/project-instructions.md#rest-api-and-mcp-parity).
+
 The GitHub Copilot files in `.github/` are bridge files only. They point Copilot at the `.opencode/` source-of-truth files and should not contain duplicated long-form rules.
 
 Project-specific OpenCode agents live in `.opencode/agents/`:

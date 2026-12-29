@@ -88,13 +88,19 @@
                 >
                   <div class="episode-titles-grid">
                     @for (episodeIndex of getEpisodeIndices(season.episodes().value()); track $index) {
+                      @let title = getEpisodeTitle(index, episodeIndex);
+                      @let invalidTitle = !isEpisodeTitle(title);
                       <libc-input
                         data-test-id="series-metadata-episode-title"
                         type="text"
                         [label]="translations.episodes() + ' ' + (episodeIndex + 1)"
-                        [value]="getEpisodeTitle(index, episodeIndex)"
+                        [value]="title"
+                        [dirty]="invalidTitle"
+                        [errors]="invalidTitle ? [{ kind: 'maxLength' }] : []"
                         (valueChange)="setEpisodeTitle(index, episodeIndex, $event ?? '')"
-                      />
+                      >
+                        <ng-container errors>{{ translations.episodeTitleError() }}</ng-container>
+                      </libc-input>
                     }
                   </div>
                 </libc-details>
@@ -128,7 +134,9 @@
     </div>
     <div aria-live="polite" aria-atomic="true">
       @if (!valid()) {
-        <p class="validation-message" data-test-id="series-metadata-validation">{{ translations.validation() }}</p>
+        <p class="validation-message" data-test-id="series-metadata-validation">
+          {{ invalidTitles() ? translations.episodeTitleError() : translations.validation() }}
+        </p>
       }
       @if (reducesMetadata()) {
         <p class="progress-warning" data-test-id="series-metadata-progress-warning">

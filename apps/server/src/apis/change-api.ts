@@ -1,5 +1,4 @@
 import { API_PREFIX } from '@shared/constants/api-const';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import { ChangeApiRequestModel, ChangeApiResponseModel } from '@shared/models/api-model';
 import { changeCollectionItemTagValidation } from '@shared/utils/collection-item-tag-validation-util';
 import type { FastifyInstance } from 'fastify';
@@ -9,15 +8,18 @@ import {
   findCollectionItemByExternalIdOrCanonicalItemId,
   findCollectionItemByImdbId,
   findCollectionItemByCanonicalItemId,
+  hasConflictingCanonicalItems,
   syncTrackingCompletedTagByExternalId,
   updateCollectionItemByRow,
 } from '../core/database/repositories/collection';
+import { getApiItemHash } from '../core/database/repositories/collection/collection-mapper';
 import { resolveCanonicalItemIds } from '../core/database/repositories/external-item-identity-repository';
 import { canAccessShare } from '../core/database/repositories/share-repository';
-import { findUserByShareCode } from '../core/database/repositories/user-repository';
+import { hasSeriesTrackingData } from '../core/database/repositories/tracking-season-repository';
+import { resolveCollectionOwner } from '../core/utils/collection-item-share-target-util';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
-import { getItemHash, normalizeItem } from '../core/utils/collection-item-util';
+import { getItemHash, isValidCollectionIdentity, normalizeItem } from '../core/utils/collection-item-util';
 import { parseListType } from '../core/utils/query-parse-util';
 
 export const register = (app: FastifyInstance): void => {
@@ -26,23 +28,19 @@ export const register = (app: FastifyInstance): void => {
     { preHandler: jwtGuard },
     withErrorHandler(async (request, response) => {
       const { externalIdentitySource, externalIdentityId } = request.params as Record<string, string>;
-      if (!isExternalItemIdentitySourceName(externalIdentitySource)) return response.code(400).send();
-      const { hash } = request.body as ChangeApiRequestModel;
-      const item = normalizeItem(request.body as ChangeApiRequestModel);
-      if (!item || typeof hash !== 'string') {
+      if (!isValidCollectionIdentity(externalIdentitySource, externalIdentityId)) return response.code(400).send();
+      const body = request.body as ChangeApiRequestModel;
+      const item = normalizeItem(body);
+      if (!item || typeof body.hash !== 'string') {
         return response.code(400).send();
       }
 
       const db = getDatabase();
       const query = (request.query ?? {}) as Record<string, unknown>;
-      const listType = parseListType(query.listType) ?? 'library';
-      const ownerHash =
-        typeof query.ownerShareCode === 'string'
-          ? findUserByShareCode(db, query.ownerShareCode)?.username_hash
-          : request.usernameHash;
-      if (!ownerHash) {
-        return response.code(404).send();
-      }
+      const listType = query.listType === undefined ? 'library' : parseListType(query.listType);
+      if (!listType) return response.code(400).send();
+      const ownerHash = resolveCollectionOwner(db, request.usernameHash, query.ownerShareCode);
+      if (typeof ownerHash === 'number') return response.code(ownerHash).send();
 
       const existingItem = findCollectionItemByExternalIdOrCanonicalItemId(
         db,
@@ -72,7 +70,15 @@ export const register = (app: FastifyInstance): void => {
         return response.code(403).send();
       }
 
-      if (existingItem.content_hash !== hash) {
+      if (getApiItemHash(existingItem) !== body.hash) {
+        return response.code(409).send();
+      }
+      if (
+        listType === 'tracking' &&
+        existingItem.content_type === 'series' &&
+        item.contentType !== 'series' &&
+        hasSeriesTrackingData(db, existingItem.id)
+      ) {
         return response.code(409).send();
       }
 
@@ -112,19 +118,35 @@ export const register = (app: FastifyInstance): void => {
         item.externalItemId,
         item.externalIds
       );
-      const canonicalConflictItem = canonicalItemIds
-        .map((canonicalItemId) => findCollectionItemByCanonicalItemId(db, ownerHash, canonicalItemId, listType))
-        .find((collectionItem) => !!collectionItem);
-      if (canonicalConflictItem && canonicalConflictItem.id !== existingItem.id) {
+      if (
+        hasConflictingCanonicalItems(db, ownerHash, canonicalItemIds) ||
+        canonicalItemIds.some((canonicalItemId) => {
+          const match = findCollectionItemByCanonicalItemId(db, ownerHash, canonicalItemId, listType);
+          return match && match.id !== existingItem.id;
+        })
+      ) {
         return response.code(409).send();
       }
 
+      if (listType === 'tracking') {
+        if (item.progressCurrent === undefined) item.progressCurrent = existingItem.progress_current;
+        if (item.progressTotal === undefined) item.progressTotal = existingItem.progress_total;
+        if (item.progressCurrent !== null && item.progressTotal !== null && item.progressCurrent > item.progressTotal)
+          return response.code(400).send();
+      }
       const itemWithPlan =
         item.plannedYear === undefined && existingItem.planned_year != null
           ? normalizeItem({ ...item, plannedYear: existingItem.planned_year })!
           : item;
       const newHash = getItemHash(itemWithPlan);
-      let updatedItem = updateCollectionItemByRow(db, ownerHash, existingItem, newHash, itemWithPlan, listType);
+      let updatedItem = updateCollectionItemByRow(
+        db,
+        request.usernameHash,
+        existingItem,
+        newHash,
+        itemWithPlan,
+        listType
+      );
       if (listType === 'tracking' && item.contentType === 'series') {
         updatedItem =
           syncTrackingCompletedTagByExternalId(db, ownerHash, item.externalProvider, item.externalItemId) ??

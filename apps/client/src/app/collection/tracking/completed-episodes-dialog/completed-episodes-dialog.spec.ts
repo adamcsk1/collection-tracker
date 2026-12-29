@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { Component, viewChild, ViewContainerRef } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
@@ -22,7 +23,38 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SeriesSeasonMetadataDialog } from '../series-season-metadata-dialog/series-season-metadata-dialog';
 import { CompletedEpisodesDialog } from './completed-episodes-dialog';
 
+const episodeResponse = (hash: string, ...episodeNumbers: number[]): TrackingCompletedEpisodesApiResponseModel => {
+  const completedEpisodes = episodeNumbers.map((episode) => ({ season: 1, episode }));
+  return {
+    completedEpisodes,
+    lastCompletedEpisode: completedEpisodes.at(-1) ?? null,
+    item: {
+      hash,
+      ownerShareCode: 'owner-code',
+      externalProvider: 'omdb',
+      externalItemId: 'tt-series',
+      listType: 'tracking',
+      contentType: 'series',
+      title: 'Show',
+      titleLower: 'show',
+      tags: [],
+      genre: [],
+      image: '',
+      actors: '',
+      plot: '',
+      year: null,
+      rate: '',
+      rottenTomatoesRate: '',
+      metacriticRate: '',
+      userRate: null,
+      watchedAt: null,
+      favorite: false,
+    },
+  };
+};
+
 describe('CompletedEpisodesDialog', () => {
+  const seasons = [{ season: 1, episodes: 3, titles: [] }];
   let fixture: ComponentFixture<CompletedEpisodesDialog>;
   let component: CompletedEpisodesDialog;
   let api: {
@@ -31,7 +63,6 @@ describe('CompletedEpisodesDialog', () => {
     getTrackingSeasonsByExternalId: ReturnType<typeof vi.fn>;
     getTrackingCompletedEpisodesByExternalId: ReturnType<typeof vi.fn>;
     updateTrackingCompletedEpisodesByExternalId: ReturnType<typeof vi.fn>;
-    markAllTrackingCompletedByExternalId: ReturnType<typeof vi.fn>;
   };
   let portal: {
     close: ReturnType<typeof vi.fn>;
@@ -46,25 +77,12 @@ describe('CompletedEpisodesDialog', () => {
       getExternalMetadataProviders: vi.fn(() =>
         of({ providers: [{ name: 'omdb', supportsSeasonMetadata: true, supportsDirectImdbId: true }] })
       ),
-      refreshTrackingSeasonsByExternalId: vi.fn(() => of({ seasons: [{ season: 1, episodes: 3 }] })),
-      getTrackingSeasonsByExternalId: vi.fn(() => of({ seasons: [{ season: 1, episodes: 3, titles: [] }] })),
-      getTrackingCompletedEpisodesByExternalId: vi.fn(() =>
-        of({ completedEpisodes: [{ season: 1, episode: 2 }], lastCompletedEpisode: { season: 1, episode: 2 } })
+      refreshTrackingSeasonsByExternalId: vi.fn(() =>
+        of({ seasons, item: { hash: 'refreshed' }, completedEpisodes: [] })
       ),
-      updateTrackingCompletedEpisodesByExternalId: vi.fn(() =>
-        of({ completedEpisodes: [{ season: 1, episode: 2 }], lastCompletedEpisode: { season: 1, episode: 2 } })
-      ),
-      markAllTrackingCompletedByExternalId: vi.fn(() =>
-        of({
-          completedEpisodes: [
-            { season: 1, episode: 1 },
-            { season: 1, episode: 2 },
-            { season: 1, episode: 3 },
-          ],
-          lastCompletedEpisode: { season: 1, episode: 3 },
-          item: { hash: 'completed-hash' },
-        })
-      ),
+      getTrackingSeasonsByExternalId: vi.fn(() => of({ seasons, item: { hash: 'baseline' } })),
+      getTrackingCompletedEpisodesByExternalId: vi.fn(() => of(episodeResponse('baseline', 2))),
+      updateTrackingCompletedEpisodesByExternalId: vi.fn(() => of(episodeResponse('saved', 2))),
     };
     portal = { close: vi.fn(), open: vi.fn(), openStacked: vi.fn() };
     confirm = { open: vi.fn(() => of(true)) };
@@ -126,16 +144,7 @@ describe('CompletedEpisodesDialog', () => {
     expect(episodeCheckboxes.map((checkbox) => checkbox.checked)).toEqual([false, true, false]);
     expect(episodeLabels).toEqual(['Episode 1', 'Episode 2', 'Episode 3']);
 
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({
-        completedEpisodes: [
-          { season: 1, episode: 1 },
-          { season: 1, episode: 2 },
-          { season: 1, episode: 3 },
-        ],
-        lastCompletedEpisode: { season: 1, episode: 3 },
-      })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('saved', 1, 2, 3)));
 
     seasonToggle.click();
     await vi.waitFor(() =>
@@ -143,6 +152,7 @@ describe('CompletedEpisodesDialog', () => {
         'omdb',
         'tt-series',
         {
+          hash: 'baseline',
           completedEpisodes: [
             { season: 1, episode: 1 },
             { season: 1, episode: 2 },
@@ -189,6 +199,7 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 1, episode: 2 },
@@ -260,15 +271,7 @@ describe('CompletedEpisodesDialog', () => {
   });
 
   it('toggles an episode completed state and saves automatically', async () => {
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({
-        completedEpisodes: [
-          { season: 1, episode: 1 },
-          { season: 1, episode: 2 },
-        ],
-        lastCompletedEpisode: { season: 1, episode: 2 },
-      })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('saved', 1, 2)));
     const saved = vi.fn();
     fixture.componentRef.setInput('saved', saved);
 
@@ -282,6 +285,7 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 1, episode: 2 },
@@ -295,16 +299,15 @@ describe('CompletedEpisodesDialog', () => {
         { season: 1, episode: 1 },
         { season: 1, episode: 2 },
       ],
-      undefined
+      expect.objectContaining({ hash: 'saved' }),
+      seasons
     );
     expect(component['saveStatus']()).toBe('saved');
     expect(toastState.state.message()).toBe('');
     expect(portal.close).not.toHaveBeenCalled();
 
     api.updateTrackingCompletedEpisodesByExternalId.mockClear();
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({ completedEpisodes: [{ season: 1, episode: 1 }], lastCompletedEpisode: { season: 1, episode: 1 } })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('second', 1)));
 
     await component['onToggleEpisode'](1, 2);
 
@@ -313,6 +316,7 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'saved',
         completedEpisodes: [{ season: 1, episode: 1 }],
       },
       undefined,
@@ -321,16 +325,7 @@ describe('CompletedEpisodesDialog', () => {
   });
 
   it('toggles all episodes in a season and saves automatically', async () => {
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({
-        completedEpisodes: [
-          { season: 1, episode: 1 },
-          { season: 1, episode: 2 },
-          { season: 1, episode: 3 },
-        ],
-        lastCompletedEpisode: { season: 1, episode: 3 },
-      })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('all', 1, 2, 3)));
 
     await component['onToggleSeason'](1, 3);
 
@@ -343,6 +338,7 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 1, episode: 2 },
@@ -354,9 +350,7 @@ describe('CompletedEpisodesDialog', () => {
     );
 
     api.updateTrackingCompletedEpisodesByExternalId.mockClear();
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({ completedEpisodes: [], lastCompletedEpisode: null })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('cleared')));
 
     await component['onToggleSeason'](1, 3);
 
@@ -365,6 +359,7 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'all',
         completedEpisodes: [],
       },
       undefined,
@@ -373,15 +368,7 @@ describe('CompletedEpisodesDialog', () => {
   });
 
   it('saves completed episodes in episode order', async () => {
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({
-        completedEpisodes: [
-          { season: 1, episode: 1 },
-          { season: 1, episode: 2 },
-        ],
-        lastCompletedEpisode: { season: 1, episode: 2 },
-      })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('saved', 1, 2)));
     const saved = vi.fn();
     fixture.componentRef.setInput('saved', saved);
     component['completedEpisodes'].set([{ season: 1, episode: 2 }]);
@@ -392,6 +379,7 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 1, episode: 2 },
@@ -405,7 +393,8 @@ describe('CompletedEpisodesDialog', () => {
         { season: 1, episode: 1 },
         { season: 1, episode: 2 },
       ],
-      undefined
+      expect.objectContaining({ hash: 'saved' }),
+      seasons
     );
     expect(component['saveStatus']()).toBe('saved');
     expect(toastState.state.message()).toBe('');
@@ -415,15 +404,10 @@ describe('CompletedEpisodesDialog', () => {
   it('does not apply stale auto-save responses over newer local edits', async () => {
     const saved = vi.fn();
     fixture.componentRef.setInput('saved', saved);
-    const pendingEpisodeSave = new Subject<{
-      completedEpisodes: { season: number; episode: number }[];
-      lastCompletedEpisode: { season: number; episode: number } | null;
-    }>();
+    const pendingEpisodeSave = new Subject<TrackingCompletedEpisodesApiResponseModel>();
     api.updateTrackingCompletedEpisodesByExternalId
       .mockReturnValueOnce(pendingEpisodeSave.asObservable())
-      .mockReturnValueOnce(
-        of({ completedEpisodes: [{ season: 1, episode: 1 }], lastCompletedEpisode: { season: 1, episode: 1 } })
-      );
+      .mockReturnValueOnce(of(episodeResponse('second', 1)));
 
     const firstSave = component['onToggleEpisode'](1, 1);
     await vi.waitFor(() => expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledTimes(1));
@@ -432,13 +416,7 @@ describe('CompletedEpisodesDialog', () => {
     expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
     expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledTimes(1);
 
-    pendingEpisodeSave.next({
-      completedEpisodes: [
-        { season: 1, episode: 1 },
-        { season: 1, episode: 2 },
-      ],
-      lastCompletedEpisode: { season: 1, episode: 2 },
-    });
+    pendingEpisodeSave.next(episodeResponse('first', 1, 2));
     pendingEpisodeSave.complete();
 
     await firstSave;
@@ -452,13 +430,41 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'first',
         completedEpisodes: [{ season: 1, episode: 1 }],
       },
       undefined,
       { suppressErrorAlert: true }
     );
     expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
-    expect(saved).toHaveBeenCalledExactlyOnceWith([{ season: 1, episode: 1 }], undefined);
+    expect(saved).toHaveBeenCalledExactlyOnceWith(
+      [{ season: 1, episode: 1 }],
+      expect.objectContaining({ hash: 'second' }),
+      seasons
+    );
+  });
+
+  it('keeps the last committed hash when a later queued draft fails and is discarded', async () => {
+    const saved = vi.fn();
+    fixture.componentRef.setInput('saved', saved);
+    const committed = [
+      { season: 1, episode: 1 },
+      { season: 1, episode: 2 },
+    ];
+    const item = { hash: 'committed' };
+    api.updateTrackingCompletedEpisodesByExternalId
+      .mockReturnValueOnce(of({ completedEpisodes: committed, item }))
+      .mockReturnValueOnce(throwError(() => new Error('Second save failed')));
+
+    await Promise.all([component['onToggleEpisode'](1, 1), component['onToggleEpisode'](1, 2)]);
+    expect(component['saveStatus']()).toBe('error');
+    expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
+    confirm.open.mockReturnValueOnce(of(false)).mockReturnValueOnce(of(true));
+    expect(await component.canClose()).toBe(false);
+    expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
+    expect(await component.canClose()).toBe(true);
+    await component['onClose']();
+    expect(saved).toHaveBeenCalledExactlyOnceWith(committed, item, seasons);
   });
 
   it('closes its own portal by default when closed', async () => {
@@ -478,10 +484,7 @@ describe('CompletedEpisodesDialog', () => {
   });
 
   it('waits for a pending auto-save before closing', async () => {
-    const pendingEpisodeSave = new Subject<{
-      completedEpisodes: { season: number; episode: number }[];
-      lastCompletedEpisode: { season: number; episode: number } | null;
-    }>();
+    const pendingEpisodeSave = new Subject<TrackingCompletedEpisodesApiResponseModel>();
     api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(pendingEpisodeSave.asObservable());
 
     const episodeSave = component['onToggleEpisode'](1, 1);
@@ -492,13 +495,7 @@ describe('CompletedEpisodesDialog', () => {
 
     expect(portal.close).not.toHaveBeenCalled();
 
-    pendingEpisodeSave.next({
-      completedEpisodes: [
-        { season: 1, episode: 1 },
-        { season: 1, episode: 2 },
-      ],
-      lastCompletedEpisode: { season: 1, episode: 2 },
-    });
+    pendingEpisodeSave.next(episodeResponse('saved', 1, 2));
     pendingEpisodeSave.complete();
 
     await episodeSave;
@@ -507,15 +504,9 @@ describe('CompletedEpisodesDialog', () => {
     expect(portal.close).toHaveBeenCalledExactlyOnceWith(fixture.nativeElement);
   });
 
-  it('ignores a late initial completed episodes response after local edits', async () => {
-    const completedEpisodesLoad = new Subject<{
-      completedEpisodes: { season: number; episode: number }[];
-      lastCompletedEpisode: { season: number; episode: number } | null;
-    }>();
+  it('blocks changes until both reads supply a matching baseline', async () => {
+    const completedEpisodesLoad = new Subject<TrackingCompletedEpisodesApiResponseModel>();
     api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(completedEpisodesLoad.asObservable());
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({ completedEpisodes: [{ season: 1, episode: 1 }], lastCompletedEpisode: { season: 1, episode: 1 } })
-    );
     const lateLoadFixture = TestBed.createComponent(CompletedEpisodesDialog);
     const lateLoadComponent = lateLoadFixture.componentInstance;
     lateLoadFixture.componentRef.setInput('imdbId', 'tt-series');
@@ -523,13 +514,42 @@ describe('CompletedEpisodesDialog', () => {
     lateLoadFixture.detectChanges();
 
     await lateLoadComponent['onToggleEpisode'](1, 1);
-    completedEpisodesLoad.next({
-      completedEpisodes: [{ season: 1, episode: 2 }],
-      lastCompletedEpisode: { season: 1, episode: 2 },
-    });
+    expect(api.updateTrackingCompletedEpisodesByExternalId).not.toHaveBeenCalled();
+    completedEpisodesLoad.next(episodeResponse('baseline', 2));
     completedEpisodesLoad.complete();
 
-    expect(lateLoadComponent['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
+    expect(lateLoadComponent['completedEpisodes']()).toEqual([{ season: 1, episode: 2 }]);
+  });
+
+  it('requires a retry when seasons and progress came from different revisions', async () => {
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(of(episodeResponse('newer', 1)));
+    component['loadData']();
+    expect(component['loadError']()).toBe(true);
+    await component['onToggleEpisode'](1, 1);
+    await component['onManageSeasonMetadata']();
+    expect(api.updateTrackingCompletedEpisodesByExternalId).not.toHaveBeenCalled();
+    expect(portal.openStacked).not.toHaveBeenCalled();
+    component['loadData']();
+    expect(component['loadError']()).toBe(false);
+    expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 2 }]);
+  });
+
+  it('stops queued edits on a conflict and asks before discarding the draft', async () => {
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(
+      throwError(() => new HttpErrorResponse({ status: 409 }))
+    );
+    await Promise.all([component['onToggleEpisode'](1, 1), component['onToggleEpisode'](1, 2)]);
+    await fixture.whenStable();
+    expect(component['saveStatus']()).toBe('conflict');
+    expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
+    expect(
+      fixture.nativeElement.querySelector('[data-test-id="completed-episodes-save-status"]').textContent
+    ).toContain('Message.SeriesConflict');
+    await component['onRetrySave']();
+    expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledOnce();
+    confirm.open.mockReturnValueOnce(of(false));
+    expect(await component.canClose()).toBe(false);
+    expect(component.saved()).not.toHaveBeenCalled();
   });
 
   it('retains the optimistic draft after a failed auto-save without rejecting the event handler', async () => {
@@ -575,18 +595,12 @@ describe('CompletedEpisodesDialog', () => {
     const allowed = vi.fn();
     const closing = shell.beforeClose()!().then(allowed);
     const secondSave = component['onToggleEpisode'](1, 2);
-    firstResponse.next({
-      completedEpisodes: [{ season: 1, episode: 1 }],
-      lastCompletedEpisode: { season: 1, episode: 1 },
-    });
+    firstResponse.next(episodeResponse('first', 1, 2));
     firstResponse.complete();
     await firstSave;
     await vi.waitFor(() => expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledTimes(2));
     expect(allowed).not.toHaveBeenCalled();
-    secondResponse.next({
-      completedEpisodes: [{ season: 1, episode: 1 }],
-      lastCompletedEpisode: { season: 1, episode: 1 },
-    });
+    secondResponse.next(episodeResponse('second', 1));
     secondResponse.complete();
     await secondSave;
     await closing;
@@ -603,26 +617,21 @@ describe('CompletedEpisodesDialog', () => {
     await vi.waitFor(() => expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledOnce());
     const navigation = component['onManageSeasonMetadata']();
     const secondSave = component['onToggleEpisode'](1, 3);
-    firstResponse.next({
-      completedEpisodes: [{ season: 1, episode: 1 }],
-      lastCompletedEpisode: { season: 1, episode: 1 },
-    });
+    firstResponse.next(episodeResponse('first', 1, 2));
     firstResponse.complete();
     await firstSave;
     await vi.waitFor(() => expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledTimes(2));
     expect(portal.openStacked).not.toHaveBeenCalled();
-    secondResponse.next({
-      completedEpisodes: [{ season: 1, episode: 3 }],
-      lastCompletedEpisode: { season: 1, episode: 3 },
-    });
+    secondResponse.next(episodeResponse('second', 1, 2, 3));
     secondResponse.complete();
     await secondSave;
     await navigation;
     expect(portal.openStacked).toHaveBeenCalledOnce();
+    expect(portal.openStacked.mock.calls[0][1].initialHash).toBe('second');
   });
 
   it('shows no metadata message when seasons are empty', () => {
-    api.getTrackingSeasonsByExternalId.mockReturnValue(of({ seasons: [] }));
+    api.getTrackingSeasonsByExternalId.mockReturnValue(of({ seasons: [], item: { hash: 'baseline' } }));
     component['seasonsMetadata'].set([]);
 
     expect(component['hasSeasonMetadata']()).toBe(false);
@@ -634,7 +643,7 @@ describe('CompletedEpisodesDialog', () => {
     expect(component['seasonProgress']()[0].completed).toBe(1);
     api.updateTrackingCompletedEpisodesByExternalId.mockImplementation(
       (_provider: string, _itemId: string, draft: { completedEpisodes: { season: number; episode: number }[] }) =>
-        of({ completedEpisodes: draft.completedEpisodes })
+        of(episodeResponse('saved', ...draft.completedEpisodes.map(({ episode }) => episode)))
     );
     await component['onToggleEpisode'](1, 1);
     await component['onToggleEpisode'](1, 3);
@@ -653,21 +662,24 @@ describe('CompletedEpisodesDialog', () => {
     expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
     expect(component['saveStatus']()).toBe('error');
     expect(saved).not.toHaveBeenCalled();
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({ completedEpisodes: [{ season: 1, episode: 1 }] })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('saved', 1)));
     await component['onRetrySave']();
     expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenLastCalledWith(
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [{ season: 1, episode: 1 }],
       },
       undefined,
       { suppressErrorAlert: true }
     );
     expect(component['saveStatus']()).toBe('saved');
-    expect(saved).toHaveBeenCalledExactlyOnceWith([{ season: 1, episode: 1 }], undefined);
+    expect(saved).toHaveBeenCalledExactlyOnceWith(
+      [{ season: 1, episode: 1 }],
+      expect.objectContaining({ hash: 'saved' }),
+      seasons
+    );
   });
 
   it('continues the serialized queue after an earlier save fails without applying stale failure state', async () => {
@@ -684,10 +696,7 @@ describe('CompletedEpisodesDialog', () => {
     await vi.waitFor(() => expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledTimes(2));
     expect(component['saveStatus']()).toBe('saving');
     expect(component['completedEpisodes']()).toEqual([{ season: 1, episode: 1 }]);
-    secondResponse.next({
-      completedEpisodes: [{ season: 1, episode: 1 }],
-      lastCompletedEpisode: { season: 1, episode: 1 },
-    });
+    secondResponse.next(episodeResponse('second', 1));
     secondResponse.complete();
     await secondSave;
     expect(component['saveStatus']()).toBe('saved');
@@ -762,25 +771,18 @@ describe('CompletedEpisodesDialog', () => {
   });
 
   it('retains optimistic bulk completion after failure and retries that full snapshot', async () => {
-    api.markAllTrackingCompletedByExternalId.mockReturnValue(throwError(() => new Error('Bulk save failed')));
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(throwError(() => new Error('Bulk save failed')));
     await component['onMarkAllEpisodesCompleted']();
     expect(component['saveStatus']()).toBe('error');
     expect(component['completedCount']()).toBe(3);
     expect(toastState.state.message()).toBe('');
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({
-        completedEpisodes: [
-          { season: 1, episode: 1 },
-          { season: 1, episode: 2 },
-          { season: 1, episode: 3 },
-        ],
-      })
-    );
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('saved', 1, 2, 3)));
     await component['onRetrySave']();
     expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledWith(
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 1, episode: 2 },
@@ -798,12 +800,13 @@ describe('CompletedEpisodesDialog', () => {
     await component['onMarkAllEpisodesUncompleted']();
     expect(component['saveStatus']()).toBe('error');
     expect(component['completedCount']()).toBe(0);
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(of({ completedEpisodes: [] }));
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(of(episodeResponse('saved')));
     await component['onRetrySave']();
     expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenLastCalledWith(
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [],
       },
       undefined,
@@ -813,12 +816,20 @@ describe('CompletedEpisodesDialog', () => {
   });
 
   it('fetches supported metadata then reloads metadata and progress', async () => {
-    api.getTrackingSeasonsByExternalId.mockReturnValue(of({ seasons: [{ season: 1, episodes: 4 }] }));
+    api.getTrackingSeasonsByExternalId.mockReturnValue(
+      of({ seasons: [{ season: 1, episodes: 4 }], item: { hash: 'latest' } })
+    );
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('latest', 2)));
     await component['onFetchMetadata']();
     expect(api.refreshTrackingSeasonsByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', undefined);
     expect(component['totalCount']()).toBe(4);
     expect(component['loading']()).toBe(false);
     expect(api.getTrackingCompletedEpisodesByExternalId).toHaveBeenCalledTimes(2);
+    expect(component.saved()).toHaveBeenCalledWith(
+      [{ season: 1, episode: 2 }],
+      expect.objectContaining({ hash: 'latest' }),
+      [{ season: 1, episodes: 4 }]
+    );
   });
 
   it('does not expose or execute mutations without update permission', async () => {
@@ -832,7 +843,6 @@ describe('CompletedEpisodesDialog', () => {
     await component['onMarkAllEpisodesUncompleted']();
     expect(component['menuActions']()).toEqual([]);
     expect(api.updateTrackingCompletedEpisodesByExternalId).not.toHaveBeenCalled();
-    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
     expect(api.refreshTrackingSeasonsByExternalId).not.toHaveBeenCalled();
     expect(portal.openStacked).not.toHaveBeenCalled();
     expect(confirm.open).not.toHaveBeenCalled();
@@ -841,15 +851,14 @@ describe('CompletedEpisodesDialog', () => {
   it('initializes open seasons from loaded metadata and preserves expansion after progress changes', () => {
     api.getTrackingSeasonsByExternalId.mockReturnValue(
       of({
+        item: { hash: 'baseline' },
         seasons: [
           { season: 1, episodes: 2, titles: [] },
           { season: 2, episodes: 2, titles: [] },
         ],
       })
     );
-    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({ completedEpisodes: [{ season: 1, episode: 1 }] })
-    );
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('baseline', 1)));
     component['loadData']();
 
     expect(component['openSeasons']()).toEqual(new Set([1]));
@@ -885,6 +894,7 @@ describe('CompletedEpisodesDialog', () => {
       externalItemId: 'tt-series',
       itemTitle: '',
       canUpdate: true,
+      initialHash: 'baseline',
       initialSeasons: [{ season: 1, episodes: 3, titles: [] }],
       saved: expect.any(Function),
     });
@@ -892,12 +902,106 @@ describe('CompletedEpisodesDialog', () => {
     const metadataInputs = portal.openStacked.mock.calls[0][1] as {
       saved: (seasons: [{ season: number; episodes: number; titles: string[] }], item?: { hash: string }) => void;
     };
-    api.getTrackingSeasonsByExternalId.mockReturnValue(of({ seasons: [{ season: 2, episodes: 4, titles: [] }] }));
-    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(of({ completedEpisodes: [] }));
+    api.getTrackingSeasonsByExternalId.mockReturnValue(
+      of({ seasons: [{ season: 2, episodes: 4, titles: [] }], item: { hash: 'metadata-hash' } })
+    );
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('metadata-hash')));
     metadataInputs.saved([{ season: 2, episodes: 4, titles: [] }], { hash: 'metadata-hash' });
 
     expect(component['seasonsMetadata']()).toEqual([{ season: 2, episodes: 4, titles: [] }]);
-    expect(saved).toHaveBeenCalledWith([], { hash: 'metadata-hash' });
+    expect(saved).toHaveBeenCalledWith([], expect.objectContaining({ hash: 'metadata-hash' }), [
+      { season: 2, episodes: 4, titles: [] },
+    ]);
+  });
+
+  it('retains the saved metadata hash through a failed reload and retries with server-pruned progress', async () => {
+    const saved = vi.fn();
+    fixture.componentRef.setInput('saved', saved);
+    await component['onManageSeasonMetadata']();
+    const seasons = [{ season: 1, episodes: 1 }];
+    const item = { hash: 'metadata-hash' };
+    const completedEpisodes = [{ season: 1, episode: 1 }];
+    api.getTrackingSeasonsByExternalId.mockReturnValue(of({ seasons, item }));
+    api.getTrackingCompletedEpisodesByExternalId
+      .mockReturnValueOnce(throwError(() => new Error('Reload failed')))
+      .mockReturnValueOnce(of({ completedEpisodes, item, lastCompletedEpisode: completedEpisodes[0] }));
+    portal.openStacked.mock.calls[0][1].saved(seasons, item);
+    expect(component['loadError']()).toBe(true);
+    expect(component['seasonsMetadata']()).toEqual(seasons);
+    expect(saved).not.toHaveBeenCalled();
+
+    component['loadData']();
+    expect(component['completedEpisodes']()).toEqual(completedEpisodes);
+    expect(saved).toHaveBeenCalledExactlyOnceWith(completedEpisodes, item, seasons);
+  });
+
+  it('keeps a fetched metadata hash even when closing without retrying a failed reload', async () => {
+    const saved = vi.fn();
+    fixture.componentRef.setInput('saved', saved);
+    const item = { hash: 'fetched-hash' };
+    api.refreshTrackingSeasonsByExternalId.mockReturnValue(
+      of({ seasons: [{ season: 1, episodes: 1 }], item, completedEpisodes: [] })
+    );
+    api.getTrackingSeasonsByExternalId.mockReturnValueOnce(throwError(() => new Error('Reload failed')));
+
+    await component['onFetchMetadata']();
+    expect(component['loadError']()).toBe(true);
+    expect(await component.canClose()).toBe(true);
+    await component['onClose']();
+    expect(saved).toHaveBeenCalledExactlyOnceWith([], item, [{ season: 1, episodes: 1 }]);
+  });
+
+  it('waits for the metadata write on close without depending on the follow-up read', async () => {
+    const saved = vi.fn();
+    fixture.componentRef.setInput('saved', saved);
+    const completedEpisodes = [{ season: 1, episode: 3 }];
+    const refresh = new Subject<{
+      seasons: { season: number; episodes: number }[];
+      item: { hash: string };
+      completedEpisodes: typeof completedEpisodes;
+    }>();
+    api.refreshTrackingSeasonsByExternalId.mockReturnValue(refresh);
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(new Subject());
+    const fetching = component['onFetchMetadata']();
+    const closing = component['onClose']();
+    await vi.waitFor(() => expect(api.refreshTrackingSeasonsByExternalId).toHaveBeenCalledOnce());
+    expect(portal.close).not.toHaveBeenCalled();
+
+    refresh.next({ seasons: [{ season: 1, episodes: 3 }], item: { hash: 'refreshed' }, completedEpisodes });
+    await Promise.all([fetching, closing]);
+    expect(saved).toHaveBeenCalledExactlyOnceWith(completedEpisodes, { hash: 'refreshed' }, [
+      { season: 1, episodes: 3 },
+    ]);
+    expect(portal.close).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the nested editor refresh snapshot on close if the follow-up read fails', async () => {
+    const saved = vi.fn();
+    fixture.componentRef.setInput('saved', saved);
+    await component['onManageSeasonMetadata']();
+    const item = { hash: 'refreshed' };
+    const completedEpisodes = [{ season: 1, episode: 3 }];
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(throwError(() => new Error('Reload failed')));
+    portal.openStacked.mock.calls[0][1].saved(seasons, item, completedEpisodes);
+    await component['onClose']();
+    expect(saved).toHaveBeenCalledExactlyOnceWith(completedEpisodes, item, seasons);
+  });
+
+  it('waits for the discard reload before opening metadata and never publishes discarded progress', async () => {
+    const saved = vi.fn();
+    fixture.componentRef.setInput('saved', saved);
+    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(throwError(() => new Error('Save failed')));
+    await component['onToggleEpisode'](1, 1);
+    const reload = new Subject<TrackingCompletedEpisodesApiResponseModel>();
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(reload).mockReturnValue(new Subject());
+    await component['onManageSeasonMetadata']();
+    expect(portal.openStacked).not.toHaveBeenCalled();
+    reload.next(episodeResponse('baseline', 2));
+    reload.complete();
+    const item = { hash: 'metadata-hash' };
+    portal.openStacked.mock.calls[0][1].saved([{ season: 1, episodes: 3 }], item);
+    await component['onClose']();
+    expect(saved).toHaveBeenCalledExactlyOnceWith([{ season: 1, episode: 2 }], item, [{ season: 1, episodes: 3 }]);
   });
 
   it('keeps failed optimistic progress when metadata discard is cancelled', async () => {
@@ -938,11 +1042,13 @@ describe('CompletedEpisodesDialog', () => {
     expect(api.getTrackingCompletedEpisodesByExternalId).toHaveBeenCalledTimes(2);
     expect(portal.openStacked).toHaveBeenCalledOnce();
     const metadataInputs = portal.openStacked.mock.calls[0][1] as {
-      saved: (seasons: { season: number; episodes: number }[]) => void;
+      saved: (seasons: { season: number; episodes: number }[], item: { hash: string }) => void;
     };
-    api.getTrackingSeasonsByExternalId.mockReturnValue(of({ seasons: [{ season: 1, episodes: 1 }] }));
-    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(of({ completedEpisodes: [] }));
-    metadataInputs.saved([{ season: 1, episodes: 1 }]);
+    api.getTrackingSeasonsByExternalId.mockReturnValue(
+      of({ seasons: [{ season: 1, episodes: 1 }], item: { hash: 'metadata' } })
+    );
+    api.getTrackingCompletedEpisodesByExternalId.mockReturnValue(of(episodeResponse('metadata')));
+    metadataInputs.saved([{ season: 1, episodes: 1 }], { hash: 'metadata' });
     expect(component['completedEpisodes']()).toEqual([]);
     expect(component['totalCount']()).toBe(1);
     expect(confirm.open).toHaveBeenCalledOnce();
@@ -957,9 +1063,11 @@ describe('CompletedEpisodesDialog', () => {
       api.getTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(olderCompleted);
       component['loadData']();
       expect(component['loading']()).toBe(true);
-      api.getTrackingSeasonsByExternalId.mockReturnValueOnce(of({ seasons: [{ season: 2, episodes: 1 }] }));
+      api.getTrackingSeasonsByExternalId.mockReturnValueOnce(
+        of({ seasons: [{ season: 2, episodes: 1 }], item: { hash: 'newer' } })
+      );
       api.getTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(
-        of({ completedEpisodes: [{ season: 2, episode: 1 }] })
+        of({ completedEpisodes: [{ season: 2, episode: 1 }], item: { hash: 'newer' } })
       );
       component['loadData']();
 
@@ -967,10 +1075,7 @@ describe('CompletedEpisodesDialog', () => {
       else {
         olderSeasons.next({ seasons: [{ season: 1, episodes: 3 }] });
         olderSeasons.complete();
-        olderCompleted.next({
-          completedEpisodes: [{ season: 1, episode: 2 }],
-          lastCompletedEpisode: { season: 1, episode: 2 },
-        });
+        olderCompleted.next(episodeResponse('older', 2));
         olderCompleted.complete();
       }
 
@@ -993,99 +1098,78 @@ describe('CompletedEpisodesDialog', () => {
     );
   });
 
-  it('marks all shared owner episodes through owner-scoped update', async () => {
-    fixture.componentRef.setInput('ownerShareCode', 'owner-code');
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
-      of({
-        completedEpisodes: [
-          { season: 1, episode: 1 },
-          { season: 1, episode: 2 },
-          { season: 1, episode: 3 },
-        ],
-        lastCompletedEpisode: { season: 1, episode: 3 },
-      })
-    );
-
-    await component['onMarkAllEpisodesCompleted']();
-
-    expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledWith(
-      'omdb',
-      'tt-series',
-      {
-        completedEpisodes: [
-          { season: 1, episode: 1 },
-          { season: 1, episode: 2 },
-          { season: 1, episode: 3 },
-        ],
-      },
-      'owner-code',
-      { suppressErrorAlert: true }
-    );
-    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
-  });
-
   it('shows toast when no season metadata exists on mark all completed', async () => {
     component['seasonsMetadata'].set([]);
 
     await component['onMarkAllEpisodesCompleted']();
 
-    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
+    expect(api.updateTrackingCompletedEpisodesByExternalId).not.toHaveBeenCalled();
     expect(toastState.state.message()).toBe('Toast.SetSeasonMetadataFirst');
   });
 
-  it('marks all episodes completed after confirmation', async () => {
-    const saved = vi.fn();
-    fixture.componentRef.setInput('saved', saved);
+  it.each([undefined, 'owner-code'])(
+    'marks all displayed episodes completed at the reviewed revision for owner %s',
+    async (owner) => {
+      fixture.componentRef.setInput('ownerShareCode', owner);
+      const result = episodeResponse('completed-hash', 1, 2, 3);
+      api.updateTrackingCompletedEpisodesByExternalId.mockReturnValueOnce(of(result));
+      const saved = vi.fn();
+      fixture.componentRef.setInput('saved', saved);
 
-    await component['onMarkAllEpisodesCompleted']();
+      await component['onMarkAllEpisodesCompleted']();
 
-    expect(api.markAllTrackingCompletedByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', {
-      suppressErrorAlert: true,
-    });
-    expect(component['completedEpisodes']()).toEqual([
-      { season: 1, episode: 1 },
-      { season: 1, episode: 2 },
-      { season: 1, episode: 3 },
-    ]);
-    expect(saved).toHaveBeenCalledWith(
-      [
+      expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledWith(
+        'omdb',
+        'tt-series',
+        { hash: 'baseline', completedEpisodes: result.completedEpisodes },
+        owner,
+        { suppressErrorAlert: true }
+      );
+      expect(component['completedEpisodes']()).toEqual([
         { season: 1, episode: 1 },
         { season: 1, episode: 2 },
         { season: 1, episode: 3 },
-      ],
-      { hash: 'completed-hash' }
-    );
-    expect(toastState.state.message()).toBe('Toast.AllEpisodesMarkedCompleted');
-  });
+      ]);
+      expect(saved).toHaveBeenCalledWith(
+        [
+          { season: 1, episode: 1 },
+          { season: 1, episode: 2 },
+          { season: 1, episode: 3 },
+        ],
+        result.item,
+        seasons
+      );
+      expect(toastState.state.message()).toBe('Toast.AllEpisodesMarkedCompleted');
+    }
+  );
 
   it('queues mark all completed behind a pending episode auto-save', async () => {
-    const pendingEpisodeSave = new Subject<{
-      completedEpisodes: { season: number; episode: number }[];
-      lastCompletedEpisode: { season: number; episode: number } | null;
-    }>();
-    api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(pendingEpisodeSave.asObservable());
+    const pendingEpisodeSave = new Subject<TrackingCompletedEpisodesApiResponseModel>();
+    const result = episodeResponse('all', 1, 2, 3);
+    api.updateTrackingCompletedEpisodesByExternalId
+      .mockReturnValueOnce(pendingEpisodeSave.asObservable())
+      .mockReturnValueOnce(of(result));
 
     const episodeSave = component['onToggleEpisode'](1, 1);
     await vi.waitFor(() => expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalled());
     const markAllSave = component['onMarkAllEpisodesCompleted']();
 
-    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
+    expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenCalledOnce();
 
-    pendingEpisodeSave.next({
-      completedEpisodes: [
-        { season: 1, episode: 1 },
-        { season: 1, episode: 2 },
-      ],
-      lastCompletedEpisode: { season: 1, episode: 2 },
-    });
+    pendingEpisodeSave.next(episodeResponse('first', 1, 2));
     pendingEpisodeSave.complete();
 
     await episodeSave;
     await markAllSave;
 
-    expect(api.markAllTrackingCompletedByExternalId).toHaveBeenCalledWith('omdb', 'tt-series', {
-      suppressErrorAlert: true,
-    });
+    expect(api.updateTrackingCompletedEpisodesByExternalId).toHaveBeenNthCalledWith(
+      2,
+      'omdb',
+      'tt-series',
+      { hash: 'first', completedEpisodes: result.completedEpisodes },
+      undefined,
+      { suppressErrorAlert: true }
+    );
     expect(component['completedEpisodes']()).toEqual([
       { season: 1, episode: 1 },
       { season: 1, episode: 2 },
@@ -1099,10 +1183,11 @@ describe('CompletedEpisodesDialog', () => {
 
     await component['onMarkAllEpisodesCompleted']();
 
-    expect(api.markAllTrackingCompletedByExternalId).not.toHaveBeenCalled();
+    expect(api.updateTrackingCompletedEpisodesByExternalId).not.toHaveBeenCalled();
   });
 
-  it('clears completed episodes after confirmation', async () => {
+  it.each([undefined, 'owner-code'])('clears completed episodes after confirmation for owner %s', async (owner) => {
+    fixture.componentRef.setInput('ownerShareCode', owner);
     const saved = vi.fn();
     fixture.componentRef.setInput('saved', saved);
     api.updateTrackingCompletedEpisodesByExternalId.mockReturnValue(
@@ -1120,13 +1205,14 @@ describe('CompletedEpisodesDialog', () => {
       'omdb',
       'tt-series',
       {
+        hash: 'baseline',
         completedEpisodes: [],
       },
-      undefined,
+      owner,
       { suppressErrorAlert: true }
     );
     expect(component['completedEpisodes']()).toEqual([]);
-    expect(saved).toHaveBeenCalledWith([], { hash: 'uncompleted-hash' });
+    expect(saved).toHaveBeenCalledWith([], { hash: 'uncompleted-hash' }, seasons);
     expect(toastState.state.message()).toBe('Toast.AllEpisodesMarkedUncompleted');
   });
 
@@ -1160,8 +1246,10 @@ describe('CompletedEpisodesDialog pending close', () => {
           provide: ApiService,
           useValue: {
             getExternalMetadataProviders: vi.fn(() => of({ providers: [] })),
-            getTrackingSeasonsByExternalId: vi.fn(() => of({ seasons: [{ season: 1, episodes: 3 }] })),
-            getTrackingCompletedEpisodesByExternalId: vi.fn(() => of({ completedEpisodes: [] })),
+            getTrackingSeasonsByExternalId: vi.fn(() =>
+              of({ seasons: [{ season: 1, episodes: 3 }], item: { hash: 'baseline' } })
+            ),
+            getTrackingCompletedEpisodesByExternalId: vi.fn(() => of(episodeResponse('baseline'))),
             updateTrackingCompletedEpisodesByExternalId: update,
           },
         },

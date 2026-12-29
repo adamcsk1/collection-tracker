@@ -11,6 +11,9 @@ const insertUser = (usernameHash = 'user') => {
   getDatabase().prepare('INSERT INTO users (username_hash, user_token_hash) VALUES (?, ?)').run(usernameHash, 'token');
 };
 
+const ownAlbum = 'f509c5ff-ad54-4dde-b61e-24f750965835';
+const otherAlbum = 'release-group:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+
 const insertAlbumItem = (albumId: string, listType = 'music', usernameHash = 'user') => {
   const result = getDatabase()
     .prepare(
@@ -31,8 +34,9 @@ describe('mark-all-music-completed-api', () => {
   it('completes only albums from the current user music list', async () => {
     insertUser();
     insertUser('other-user');
-    insertAlbumItem('own-album');
-    insertAlbumItem('other-album', 'music', 'other-user');
+    insertAlbumItem(ownAlbum);
+    insertAlbumItem('legacy-invalid-mbid');
+    insertAlbumItem(otherAlbum, 'music', 'other-user');
 
     const response = mockResponse();
     const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
@@ -48,14 +52,14 @@ describe('mark-all-music-completed-api', () => {
           "SELECT external_item_id FROM collection_items WHERE username_hash = 'user' AND list_type = 'tracking'"
         )
         .all()
-    ).toEqual([{ external_item_id: 'own-album' }]);
+    ).toEqual([{ external_item_id: ownAlbum }]);
   });
 
-  it('completes albums from a readable all shared music list', async () => {
+  it('completes albums from a shared music list before yielding after authorization', async () => {
     insertUser();
     insertUser('owner');
-    insertAlbumItem('own-album');
-    insertAlbumItem('shared-album', 'music', 'owner');
+    insertAlbumItem(ownAlbum);
+    insertAlbumItem(otherAlbum, 'music', 'owner');
     insertShare(getDatabase(), 'owner', 'user', [
       {
         listType: 'music',
@@ -75,23 +79,20 @@ describe('mark-all-music-completed-api', () => {
     const { register } = await import('./mark-all-music-completed-api');
     register(app);
 
-    await handlerPromise();
-
+    const pending = handlerPromise();
+    const rows = getDatabase()
+      .prepare("SELECT external_item_id FROM collection_items WHERE username_hash = 'user' AND list_type = 'tracking'")
+      .all();
+    await pending;
     expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
-    expect(
-      getDatabase()
-        .prepare(
-          "SELECT external_item_id FROM collection_items WHERE username_hash = 'user' AND list_type = 'tracking'"
-        )
-        .all()
-    ).toEqual([{ external_item_id: 'shared-album' }]);
+    expect(rows).toEqual([{ external_item_id: otherAlbum }]);
   });
 
   it('completes only explicitly selected shared albums', async () => {
     insertUser();
     insertUser('owner');
-    const selectedItemId = insertAlbumItem('selected-album', 'music', 'owner');
-    insertAlbumItem('hidden-album', 'music', 'owner');
+    const selectedItemId = insertAlbumItem(otherAlbum, 'music', 'owner');
+    insertAlbumItem(ownAlbum, 'music', 'owner');
     upsertShare(getDatabase(), 'owner', 'user', []);
     const selectedItem = getDatabase()
       .prepare('SELECT * FROM collection_items WHERE id = ?')
@@ -119,14 +120,14 @@ describe('mark-all-music-completed-api', () => {
           "SELECT external_item_id FROM collection_items WHERE username_hash = 'user' AND list_type = 'tracking'"
         )
         .all()
-    ).toEqual([{ external_item_id: 'selected-album' }]);
+    ).toEqual([{ external_item_id: otherAlbum }]);
   });
 
   it('returns 403 when the user cannot read the shared music list', async () => {
     insertUser();
     insertUser('owner');
     insertLibraryShare(getDatabase(), 'owner', 'user', { canRead: true });
-    insertAlbumItem('shared-album', 'music', 'owner');
+    insertAlbumItem(otherAlbum, 'music', 'owner');
     const response = mockResponse();
     const { app, handlerPromise } = buildApp(
       { usernameHash: 'user', query: { ownerShareCode: getUserShareCode('owner') } },
@@ -142,19 +143,19 @@ describe('mark-all-music-completed-api', () => {
     expect(getDatabase().prepare("SELECT 1 FROM collection_items WHERE list_type = 'tracking'").all()).toEqual([]);
   });
 
-  it('returns 404 when the shared music owner is missing', async () => {
+  it.each([
+    ['missing-owner-code', 404],
+    [['other', 'other'], 400],
+  ] as const)('rejects invalid music owner %j', async (ownerShareCode, status) => {
     insertUser();
     const response = mockResponse();
-    const { app, handlerPromise } = buildApp(
-      { usernameHash: 'user', query: { ownerShareCode: 'missing-owner-code' } },
-      response
-    );
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user', query: { ownerShareCode } }, response);
     const { register } = await import('./mark-all-music-completed-api');
     register(app);
 
     await handlerPromise();
 
-    expect(response.code).toHaveBeenCalledWith(404);
+    expect(response.code).toHaveBeenCalledWith(status);
     expect(response.send).toHaveBeenCalledWith();
   });
 });

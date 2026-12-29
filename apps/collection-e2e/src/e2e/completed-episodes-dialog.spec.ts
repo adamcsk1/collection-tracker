@@ -2,7 +2,7 @@ import type { Page, Response } from '@playwright/test';
 import { buildCollectionItem } from '../fixtures/collection-item';
 import { createCollectionPage } from '../page-objects/collection.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
-import { expect, test } from '../support/test';
+import { expect, seedSeriesTracking, test } from '../support/test';
 
 let collectionPage: ReturnType<typeof createCollectionPage>;
 
@@ -28,6 +28,48 @@ const waitForTrackingItem = async (responsePromise: Promise<Response>, imdbId: s
   const body = (await response.json()) as { data: Array<{ IMDbId: string }> };
   expect(body.data.some((item) => item.IMDbId === imdbId)).toBe(true);
 };
+
+test('saves seasons, episodes and a subsequent edit for a compound series ID without an IMDb ID', async ({
+  page,
+  autoLogin,
+  api,
+}) => {
+  await autoLogin();
+  const externalItemId = 'catalog/123';
+  const path = `/api/v1/collection-items/omdb/${encodeURIComponent(externalItemId)}`;
+  await api.request('POST', '/api/v1/collection-items', {
+    ...buildCollectionItem('Compound series', 'series', externalItemId, 'tracking'),
+    IMDbId: undefined,
+  });
+  await collectionPage.visitTracking();
+  await collectionPage.getListItems().filter({ hasText: 'Compound series' }).click();
+  await collectionPage.openItemActions();
+  await collectionPage.getItemDialogManageSeriesMetadataButton().click();
+  await collectionPage.getSeriesMetadataAddButton().click();
+  await collectionPage.getSeriesMetadataEpisodeInputs().first().fill('3');
+  const seasonSave = page.waitForResponse(
+    (response) => response.request().method() === 'PUT' && response.url().includes(`${path}/tracking/seasons`)
+  );
+  await collectionPage.getSeriesMetadataSaveButton().click();
+  expect((await seasonSave).status()).toBe(200);
+
+  await collectionPage.getItemDialogManageCompletedEpisodesButton().click();
+  await expect(collectionPage.getCompletedEpisodesEpisodeCheckbox()).toHaveCount(3);
+  const episodeSave = getCompletedEpisodesResponse(page);
+  await collectionPage.getCompletedEpisodesEpisodeCheckbox().first().check();
+  expect((await episodeSave).status()).toBe(200);
+  await collectionPage.getCompletedEpisodesCloseButton().click();
+  await expect(collectionPage.getItemDialogEpisodeProgressChip()).toContainText('S01E01');
+  await collectionPage.openItemActions();
+  await collectionPage.getItemDialogEditButton().click();
+  await collectionPage.getItemDialogTitleInput().fill('Edited series');
+  const edit = page.waitForResponse(
+    (response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === path
+  );
+  await collectionPage.getItemDialogSaveButton().click();
+  expect((await edit).status()).toBe(200);
+  await expect(collectionPage.getItemDialogHost()).toContainText('Edited series');
+});
 
 test.describe('Completed episodes dialog', () => {
   const imdbId = 'tt8300002';
@@ -68,7 +110,7 @@ test.describe('Completed episodes dialog', () => {
   }
 
   test('opens dialog and shows episodes when metadata exists', async ({ api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [
         { season: 1, episodes: 3 },
         { season: 2, episodes: 2 },
@@ -85,7 +127,7 @@ test.describe('Completed episodes dialog', () => {
   });
 
   test('checks individual episodes and saves', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
 
@@ -95,10 +137,13 @@ test.describe('Completed episodes dialog', () => {
 
     const firstSaveResponsePromise = getCompletedEpisodesResponse(page);
     await collectionPage.getCompletedEpisodesEpisodeCheckbox().nth(0).check();
-    expect((await firstSaveResponsePromise).status()).toBe(200);
+    const firstSave = await firstSaveResponsePromise;
+    expect(firstSave.status()).toBe(200);
     const secondSaveResponsePromise = getCompletedEpisodesResponse(page);
     await collectionPage.getCompletedEpisodesEpisodeCheckbox().nth(1).check();
-    expect((await secondSaveResponsePromise).status()).toBe(200);
+    const secondSave = await secondSaveResponsePromise;
+    expect(secondSave.status()).toBe(200);
+    expect(secondSave.request().postDataJSON().hash).toBe((await firstSave.json()).data.item.hash);
     await expect(collectionPage.getCompletedEpisodesProgress()).toContainText('2');
     await expect(collectionPage.getCompletedEpisodesSaveStatus()).toContainText('Saved');
     await collectionPage.closeDialogByOverlay();
@@ -107,8 +152,28 @@ test.describe('Completed episodes dialog', () => {
     await expect(collectionPage.getItemDialogEpisodeProgressChip()).toContainText('S01E02');
   });
 
+  test('keeps another session’s progress when an episode draft is stale', async ({ page, api }) => {
+    const baseline = await seedSeriesTracking(api, imdbId, { seasons: [{ season: 1, episodes: 3 }] });
+    await collectionPage.getListItems().filter({ hasText: seriesTitle }).click();
+    await collectionPage.getItemDialogManageCompletedEpisodesButton().click();
+    await expect(collectionPage.getCompletedEpisodesEpisodeCheckbox()).toHaveCount(3);
+    const completedEpisodes = [{ season: 1, episode: 2 }];
+    await seedSeriesTracking(api, imdbId, { completedEpisodes });
+    const save = getCompletedEpisodesResponse(page);
+    await collectionPage.getCompletedEpisodesEpisodeCheckbox().first().check();
+    const conflict = await save;
+    expect(conflict.request().postDataJSON().hash).toBe((await baseline.json()).data.item.hash);
+    expect(conflict.status()).toBe(409);
+    await expect(collectionPage.getCompletedEpisodesSaveStatus()).toContainText('changed elsewhere');
+    await collectionPage.getCompletedEpisodesCloseButton().click();
+    await createMessageDialog(page).cancel();
+    await expect(collectionPage.getCompletedEpisodesEpisodeCheckbox().first()).toBeChecked();
+    const stored = await api.request('GET', `/api/v1/collection-items/omdb/${imdbId}/tracking/completed-episodes`);
+    expect((await stored.json()).data.completedEpisodes).toEqual(completedEpisodes);
+  });
+
   test('uses season toggle to mark all episodes completed', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
 
@@ -130,10 +195,10 @@ test.describe('Completed episodes dialog', () => {
   });
 
   test('unchecks episodes and saves', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/completed-episodes`, {
+    await seedSeriesTracking(api, imdbId, {
       completedEpisodes: [
         { season: 1, episode: 1 },
         { season: 1, episode: 2 },
@@ -158,7 +223,7 @@ test.describe('Completed episodes dialog', () => {
   });
 
   test('persists completed episodes across dialog re-opens', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
 
@@ -178,8 +243,33 @@ test.describe('Completed episodes dialog', () => {
     await expect(collectionPage.getCompletedEpisodesEpisodeCheckbox().nth(0)).toBeChecked();
   });
 
+  test('keeps the saved season count when switching editors and removes pruned progress', async ({ page }) => {
+    await collectionPage.getListItems().filter({ hasText: seriesTitle }).click();
+    await collectionPage.getItemDialogManageCompletedEpisodesButton().click();
+    await collectionPage.getCompletedEpisodesManageSeasonMetadataButton().click();
+    await collectionPage.getSeriesMetadataAddButton().click();
+    await collectionPage.getSeriesMetadataEpisodeInputs().first().fill('3');
+    await collectionPage.getSeriesMetadataSaveButton().click();
+    const episodeSave = getCompletedEpisodesResponse(page);
+    await collectionPage.getCompletedEpisodesEpisodeCheckbox().nth(2).check();
+    expect((await episodeSave).status()).toBe(200);
+    await collectionPage.getCompletedEpisodesCloseButton().click();
+    await expect(collectionPage.getItemDialogEpisodeProgressChip()).toContainText('S01E03');
+
+    await collectionPage.openItemActions();
+    await collectionPage.getItemDialogManageSeriesMetadataButton().click();
+    await expect(collectionPage.getSeriesMetadataSeasonToggles()).toHaveCount(1);
+    await collectionPage.expandSeriesMetadataSeason(0);
+    await expect(collectionPage.getSeriesMetadataEpisodeInputs().first()).toHaveValue('3');
+    await collectionPage.getSeriesMetadataEpisodeInputs().first().fill('1');
+    await collectionPage.getSeriesMetadataSaveButton().click();
+    await createMessageDialog(page).confirm('Series metadata');
+    await expect(collectionPage.getSeriesMetadataDialogHost()).toHaveCount(0);
+    await expect(collectionPage.getItemDialogEpisodeProgressChip()).toContainText('N/A');
+  });
+
   test('updates the item dialog when closed immediately after an episode edit', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
 
@@ -203,10 +293,10 @@ test.describe('Completed episodes dialog', () => {
     page,
     api,
   }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/completed-episodes`, {
+    await seedSeriesTracking(api, imdbId, {
       completedEpisodes: [{ season: 1, episode: 1 }],
     });
     await collectionPage.getListItems().filter({ hasText: seriesTitle }).click();
@@ -234,13 +324,13 @@ test.describe('Completed episodes dialog', () => {
       ...buildCollectionItem(incompleteSeriesTitle, 'series', incompleteImdbId),
       listType: 'tracking',
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 2 }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${incompleteImdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, incompleteImdbId, {
       seasons: [{ season: 1, episodes: 2 }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${incompleteImdbId}/tracking/completed-episodes`, {
+    await seedSeriesTracking(api, incompleteImdbId, {
       completedEpisodes: [{ season: 1, episode: 1 }],
     });
 
@@ -282,7 +372,10 @@ test.describe('Completed episodes dialog', () => {
     await collectionPage.getCompletedEpisodesMarkAllUncompletedButton().click();
     await createMessageDialog(page).confirm('Series');
     const markUncompletedResponse = await markUncompletedResponsePromise;
-    expect(markUncompletedResponse.request().postDataJSON()).toEqual({ completedEpisodes: [] });
+    expect(markUncompletedResponse.request().postDataJSON()).toEqual({
+      hash: expect.any(String),
+      completedEpisodes: [],
+    });
     expect(markUncompletedResponse.status()).toBe(200);
     await collectionPage.closeDialogByOverlay();
     await expect(collectionPage.getCompletedEpisodesDialogHost()).toHaveCount(0);
@@ -300,17 +393,17 @@ test.describe('Completed episodes dialog', () => {
   });
 
   test('removes stale completed episodes when season metadata is reduced', async ({ page, api }) => {
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 3 }],
     });
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/completed-episodes`, {
+    await seedSeriesTracking(api, imdbId, {
       completedEpisodes: [
         { season: 1, episode: 1 },
         { season: 1, episode: 3 },
       ],
     });
 
-    await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+    await seedSeriesTracking(api, imdbId, {
       seasons: [{ season: 1, episodes: 1 }],
     });
 
@@ -341,7 +434,7 @@ test.describe('Completed episodes dialog', () => {
       api,
     }, testInfo) => {
       await page.setViewportSize(viewport);
-      await api.request('PUT', `/api/v1/collection-items/omdb/${imdbId}/tracking/seasons`, {
+      await seedSeriesTracking(api, imdbId, {
         seasons: [{ season: 1, episodes: 24, titles: ['A long episode title that must wrap within the dialog'] }],
       });
       await collectionPage.getListItems().filter({ hasText: seriesTitle }).click();

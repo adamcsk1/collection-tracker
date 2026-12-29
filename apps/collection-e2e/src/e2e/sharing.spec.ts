@@ -1,5 +1,7 @@
 import type { Page } from '@playwright/test';
+import { buildCollectionItem } from '../fixtures/collection-item';
 import { buildOmdbItem, buildOmdbSearchResult } from '../fixtures/omdb';
+import { buildBooksItem } from '../fixtures/openlibrary';
 import { createCollectionPage } from '../page-objects/collection.po';
 import { createSettingsPage } from '../page-objects/settings.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
@@ -12,7 +14,7 @@ import {
   libraryMovieSeriesGrants,
   uniqueImdbId,
 } from '../support/share-helpers';
-import { expect, test } from '../support/test';
+import { expect, test, waitForApiResponse } from '../support/test';
 
 let page: Page;
 let collectionPage: ReturnType<typeof createCollectionPage>;
@@ -219,7 +221,7 @@ test.describe('Collection sharing - library movie permissions', () => {
     await omdbSearchResponse;
     await collectionPage.getNewItemLibrarySelect().selectOption(owner.shareCode);
     const omdbItemResponse = waitForResponse('GET', '/api/v1/external-metadata/items');
-    const createItemResponse = waitForResponse('POST', '/api/v1/collection-items');
+    const createItemResponse = waitForApiResponse(page, 'POST', '/api/v1/collection-items');
     await collectionPage.getNewItemSaveAndCloseButton().click();
     await omdbItemResponse;
     const response = await createItemResponse;
@@ -258,9 +260,18 @@ test.describe('Collection sharing - library movie permissions', () => {
     await collectionPage.getNewItemManualModeButton().click();
     await collectionPage.getNewItemLibrarySelect().selectOption(owner.shareCode);
     await collectionPage.getNewItemManualTitleInput().fill(title);
+    const lookupResponse = waitForApiResponse(page, 'POST', '/api/v1/collection-items/exists');
     await collectionPage.getNewItemManualImdbIdInput().fill(imdbId);
+    const lookup = await lookupResponse;
+    expect(lookup.request().postDataJSON()).toMatchObject({
+      externalIdentitySource: 'omdb',
+      externalIdentityId: imdbId,
+      externalIds: [{ source: 'imdb', id: imdbId }],
+      ownerShareCode: owner.shareCode,
+    });
+    expect(await lookup.json()).toEqual({ data: { exists: false } });
 
-    const createManualItemResponse = waitForResponse('POST', '/api/v1/collection-items');
+    const createManualItemResponse = waitForApiResponse(page, 'POST', '/api/v1/collection-items');
     await expect(collectionPage.getNewItemSaveAndCloseButton()).toBeEnabled();
     await collectionPage.getNewItemSaveAndCloseButton().click();
     const response = await createManualItemResponse;
@@ -281,6 +292,48 @@ test.describe('Collection sharing - library movie permissions', () => {
     await expect(collectionPage.getListItems()).toHaveCount(1);
     await expect(collectionPage.getListItemByTitle(title)).toBeVisible();
     await expect(collectionPage.getSharedBadges()).toHaveCount(1);
+  });
+
+  test('completes only my tracker when adding a series to a shared library', async () => {
+    const { owner, sharedUser } = await shareHelpers.setupShare([
+      grant('library', 'series', { canRead: true, canCreate: true }),
+    ]);
+    const imdbId = uniqueImdbId();
+    const series = buildCollectionItem('Shared manual series', 'series', imdbId, 'tracking');
+    const items = '/api/v1/collection-items';
+    const tracker = `${items}/omdb/${imdbId}/tracking`;
+    for (const user of [owner, sharedUser]) {
+      const created = await shareHelpers.requestAs(user, 'POST', items, series);
+      await shareHelpers.requestAs(user, 'PUT', `${tracker}/seasons`, {
+        hash: (await created.json()).data.item.hash,
+        seasons: [{ season: 1, episodes: 2 }],
+      });
+    }
+
+    await visitSharedList(sharedUser);
+    await collectionPage.getShowFunctionsButton().click();
+    await collectionPage.getAddNewButton().click();
+    await collectionPage.getNewItemManualModeButton().click();
+    await collectionPage.getNewItemManualContentTypeSelect().selectOption('series');
+    await collectionPage.getNewItemLibrarySelect().selectOption(owner.shareCode);
+    await collectionPage.getNewItemManualTitleInput().fill(series.title);
+    await collectionPage.getNewItemManualImdbIdInput().fill(imdbId);
+    await collectionPage.getNewItemCopyToTrackingAsCompletedCheckbox().check();
+    const copy = waitForApiResponse(page, 'POST', tracker);
+    await collectionPage.getNewItemSaveAndCloseButton().click();
+    const response = await copy;
+    expect(response.status()).toBe(200);
+    expect(new URL(response.url()).searchParams.get('ownerShareCode')).toBe(owner.shareCode);
+    expect(new URL(response.url()).searchParams.get('completeSeries')).toBe('true');
+    const progress = async (user: TestUser) => {
+      const saved = await shareHelpers.requestAs(user, 'GET', `${tracker}/completed-episodes`);
+      return (await saved.json()).data.completedEpisodes;
+    };
+    expect(await progress(sharedUser)).toEqual([
+      { season: 1, episode: 1 },
+      { season: 1, episode: 2 },
+    ]);
+    expect(await progress(owner)).toEqual([]);
   });
 
   test('uses the configured default shared library when adding a new item', async () => {
@@ -325,7 +378,7 @@ test.describe('Collection sharing - library movie permissions', () => {
     await omdbSearchResponse;
     await expect(collectionPage.getNewItemLibrarySelect()).toHaveValue(owner.shareCode);
     const omdbItemResponse = waitForResponse('GET', '/api/v1/external-metadata/items');
-    const createItemResponse = waitForResponse('POST', '/api/v1/collection-items');
+    const createItemResponse = waitForApiResponse(page, 'POST', '/api/v1/collection-items');
     await collectionPage.getNewItemSaveAndCloseButton().click();
     await omdbItemResponse;
     const createResponse = await createItemResponse;
@@ -337,11 +390,14 @@ test.describe('Collection sharing - library movie permissions', () => {
     const { owner, sharedUser } = await shareHelpers.setupShare(
       libraryMovieSeriesGrants({ canRead: true, canCreate: false, canUpdate: true, canDelete: false })
     );
-    await shareHelpers.seedOwnerItem(owner, { title: 'Shared Update Movie', externalId: uniqueImdbId() });
+    const externalId = uniqueImdbId();
+    await shareHelpers.seedOwnerItem(owner, { title: 'Shared Update Movie', externalId });
+    await shareHelpers.seedOwnerItem(sharedUser, { title: 'My completed movie', externalId, listType: 'tracking' });
     await visitSharedList(sharedUser);
 
     await collectionPage.getListItemImages().first().click();
     await assertDialogPermissions({ update: true, delete: false });
+    await expect(collectionPage.getItemDialogMarkUnfinishedButton()).toBeVisible();
     await collectionPage.openItemActions();
     await collectionPage.getItemDialogEditButton().click();
     await collectionPage.getItemDialogTitleInput().fill('Shared Updated Movie');
@@ -351,6 +407,7 @@ test.describe('Collection sharing - library movie permissions', () => {
     expect(response.status()).toBe(200);
     expect(response.request().url()).toContain(`ownerShareCode=${encodeURIComponent(owner.shareCode)}`);
     await expect(collectionPage.getListItemByTitle('Shared Updated Movie')).toBeVisible();
+    await expect(collectionPage.getItemDialogMarkUnfinishedButton()).toBeVisible();
   });
 
   test('allows deleting with delete permission but hides edit action', async () => {
@@ -670,6 +727,149 @@ test.describe('Collection sharing - image refresh', () => {
 });
 
 test.describe('Collection sharing - tracking dual path', () => {
+  test('copies a shared Up Next movie without moving the viewer’s copy with the same ID', async () => {
+    const { owner, sharedUser } = await shareHelpers.setupShare([grant('up-next', 'movie')]);
+    const externalId = uniqueImdbId();
+    const sharedTitle = 'Shared Up Next movie';
+    const ownTitle = 'My Up Next movie';
+    await shareHelpers.seedOwnerItem(sharedUser, { externalId, title: ownTitle, listType: 'up-next' });
+    await shareHelpers.seedOwnerItem(owner, { externalId, title: sharedTitle, listType: 'up-next' });
+    await visitSharedList(sharedUser, 'up-next');
+
+    await collectionPage.getListItemByTitle(sharedTitle).click();
+    await expect(collectionPage.getItemDialogSharedLibraryBadge()).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`itemOwner=${owner.shareCode}`));
+    await page.reload();
+    await expect(collectionPage.getItemDialogHost()).toContainText(sharedTitle);
+    const copy = waitForResponse('POST', `/omdb/${externalId}/tracking`);
+    await collectionPage.getItemDialogMoveFinishedButton().click();
+    const response = await copy;
+    expect(response.status()).toBe(200);
+    expect(new URL(response.url()).searchParams.get('ownerShareCode')).toBe(owner.shareCode);
+    await expect(collectionPage.getItemDialogShellHost()).toHaveCount(0);
+    await expect(page).not.toHaveURL(/itemOwner=/);
+    await page.reload();
+    await expect(collectionPage.getListItemByTitle(ownTitle)).toBeVisible();
+    await expect(collectionPage.getListItemByTitle(sharedTitle)).toBeVisible();
+    await collectionPage.visitTrackingWithQuery('shared=mine');
+    await expect(collectionPage.getListItemByTitle(sharedTitle)).toBeVisible();
+  });
+
+  test('keeps a completed movie when a shared title joins the viewer’s Wishlist and Tracking items', async () => {
+    const { owner, sharedUser } = await shareHelpers.setupShare([grant('library', 'movie')]);
+    const source = buildCollectionItem('Shared title', 'movie', uniqueImdbId());
+    const trackedId = uniqueImdbId();
+    const items = '/api/v1/collection-items';
+    await shareHelpers.requestAs(owner, 'POST', items, {
+      ...source,
+      externalIds: [{ source: 'omdb', id: trackedId }],
+    });
+    await shareHelpers.seedOwnerItem(sharedUser, {
+      externalId: source.externalItemId,
+      title: 'Wishlist film',
+      listType: 'wishlist',
+    });
+    await shareHelpers.seedOwnerItem(sharedUser, {
+      externalId: trackedId,
+      title: 'Tracked film',
+      listType: 'tracking',
+    });
+    await visitSharedList(sharedUser);
+    await collectionPage.getListItemByTitle(source.title).click();
+
+    const cleared = waitForResponse('DELETE', `${items}/omdb/${trackedId}/tracking/completed/from-source`);
+    await collectionPage.getItemDialogMarkUnfinishedButton().click();
+    expect((await cleared).status()).toBe(409);
+    await expect(page.getByTestId('toast-message')).toBeVisible();
+    await expect(collectionPage.getItemDialogMarkUnfinishedButton()).toBeVisible();
+    const tracking = await shareHelpers.requestAs(sharedUser, 'GET', `${items}?listType=tracking&shared=mine`);
+    expect((await tracking.json()).data).toMatchObject([{ externalItemId: trackedId, watched: true }]);
+  });
+
+  test('keeps episode progress saved while removal from a shared series awaits confirmation', async () => {
+    const { owner, sharedUser } = await shareHelpers.setupShare([grant('library', 'series')]);
+    const series = buildCollectionItem('Shared series', 'series', uniqueImdbId());
+    const items = '/api/v1/collection-items';
+    const tracker = `${items}/omdb/${series.externalItemId}/tracking`;
+    await shareHelpers.requestAs(owner, 'POST', items, series);
+    const created = await shareHelpers.requestAs(sharedUser, 'POST', items, { ...series, listType: 'tracking' });
+    const metadata = await shareHelpers.requestAs(sharedUser, 'PUT', `${tracker}/seasons`, {
+      hash: (await created.json()).data.item.hash,
+      seasons: [{ season: 1, episodes: 5 }],
+    });
+    await visitSharedList(sharedUser);
+    await collectionPage.getListItemByTitle(series.title).click();
+    await collectionPage.openItemActions();
+    await collectionPage.getItemDialogRemoveTrackingButton().click();
+    const confirmation = createMessageDialog(page);
+    await expect(confirmation.getDialog()).toBeVisible();
+
+    const progress = { completedEpisodes: [{ season: 1, episode: 1 }] };
+    const saved = await shareHelpers.requestAs(sharedUser, 'PUT', `${tracker}/completed-episodes`, {
+      ...progress,
+      hash: (await metadata.json()).data.item.hash,
+    });
+    expect(saved.status()).toBe(200);
+    const removal = waitForResponse('DELETE', `${tracker}/from-source?`);
+    await confirmation.confirm(series.title);
+    expect((await removal).status()).toBe(409);
+    await expect(page.getByTestId('toast-message')).toBeVisible();
+    const persisted = await shareHelpers.requestAs(sharedUser, 'GET', `${tracker}/completed-episodes`);
+    expect((await persisted.json()).data).toMatchObject(progress);
+  });
+
+  test('undoes and removes the viewer’s ISBN tracker from a shared work', async () => {
+    const { owner, sharedUser } = await shareHelpers.setupShare([grant('books', 'book')]);
+    const workTitle = 'Shared work';
+    const edition = buildBooksItem('My edition');
+    const items = '/api/v1/collection-items';
+    await shareHelpers.requestAs(owner, 'POST', items, { ...edition, title: workTitle, externalItemId: 'OL123W' });
+    await shareHelpers.requestAs(sharedUser, 'POST', items, {
+      ...edition,
+      listType: 'tracking',
+      progressCurrent: 60,
+      progressTotal: 60,
+    });
+    await visitSharedList(sharedUser, 'books');
+    await collectionPage.getListItemByTitle(workTitle).click();
+
+    const trackerPath = `${items}/openlibrary/${edition.externalItemId}`;
+    const cleared = waitForResponse('DELETE', `${trackerPath}/tracking/completed/from-source`);
+    await collectionPage.getItemDialogMarkUnfinishedButton().click();
+    expect((await cleared).status()).toBe(204);
+    await expect(collectionPage.getItemDialogMarkFinishedButton()).toBeVisible();
+    const tracking = await shareHelpers.requestAs(sharedUser, 'GET', `${items}?listType=tracking&shared=mine`);
+    expect((await tracking.json()).data).toMatchObject([
+      { title: edition.title, progressCurrent: 60, progressTotal: 60, watchedAt: null },
+    ]);
+
+    await collectionPage.openItemActions();
+    await collectionPage.getItemDialogRemoveTrackingButton().click();
+    const conflict = await shareHelpers.requestAs(sharedUser, 'POST', items, {
+      ...edition,
+      externalItemId: 'OL123W',
+      externalIds: [],
+      listType: 'wishlist',
+    });
+    const blocked = waitForResponse('DELETE', `${trackerPath}/tracking/from-source?`);
+    await createMessageDialog(page).confirm(edition.title);
+    expect((await blocked).status()).toBe(409);
+    await shareHelpers.requestAs(
+      sharedUser,
+      'DELETE',
+      `${items}/openlibrary/OL123W?listType=wishlist&hash=${(await conflict.json()).data.item.hash}`
+    );
+    await collectionPage.openItemActions();
+    await collectionPage.getItemDialogRemoveTrackingButton().click();
+    const removed = waitForResponse('DELETE', `${trackerPath}/tracking/from-source?`);
+    await createMessageDialog(page).confirm(edition.title);
+    expect((await removed).status()).toBe(204);
+    await page.reload();
+    await expect(collectionPage.getListItemByTitle(workTitle)).toBeVisible();
+    await collectionPage.visitTrackingWithQuery('shared=mine');
+    await expect(collectionPage.getEmptyState()).toBeVisible();
+  });
+
   test('copies a shared library movie into the viewer own tracking when marked watched', async () => {
     const { owner, sharedUser } = await shareHelpers.setupShare(
       libraryMovieSeriesGrants({ canRead: true, canCreate: false, canUpdate: false, canDelete: false })

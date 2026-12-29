@@ -1,3 +1,4 @@
+import { NORMALIZED_PROVIDER_MAX_ID_LENGTH } from '@node/constants/normalized-http-provider-const';
 import dotenv from 'dotenv';
 import fastify from 'fastify';
 import { existsSync } from 'fs';
@@ -16,7 +17,7 @@ export const main = async (): Promise<void> => {
     if (existsSync(envPath)) dotenv.config({ path: envPath, override: true });
     getExternalMetadataConfig();
 
-    const app = fastify({ logger: false });
+    const app = fastify({ logger: false, routerOptions: { maxParamLength: NORMALIZED_PROVIDER_MAX_ID_LENGTH } });
     registerRequestLogging(app);
     registerAllApis(app);
 

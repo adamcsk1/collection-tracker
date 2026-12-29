@@ -28,7 +28,7 @@ export const normalizeListType = (listType: CollectionListTypeModel | undefined)
 const addTagExists = (queryParts: QueryParts, tag: string, exists = true): void => {
   queryParts.where.push(`${exists ? '' : 'NOT '}EXISTS (
     SELECT 1 FROM collection_item_tags tag_filter
-    WHERE tag_filter.item_id = collection_items.id AND LOWER(tag_filter.tag) = ?
+    WHERE tag_filter.item_id = collection_items.id AND unicode_lower(tag_filter.tag) = ?
   )`);
   queryParts.params.push(tag.toLowerCase());
 };
@@ -36,72 +36,63 @@ const addTagExists = (queryParts: QueryParts, tag: string, exists = true): void 
 const addGenreExists = (queryParts: QueryParts, genre: string): void => {
   queryParts.where.push(`EXISTS (
     SELECT 1 FROM collection_item_genres genre_filter
-    WHERE genre_filter.item_id = collection_items.id AND LOWER(genre_filter.genre) = ?
+    WHERE genre_filter.item_id = collection_items.id AND unicode_lower(genre_filter.genre) = ?
   )`);
   queryParts.params.push(genre.toLowerCase());
 };
 
-const addMovieWatchedExists = (queryParts: QueryParts, usernameHash: string, exists = true): void => {
-  queryParts.where.push(`${exists ? '' : 'NOT '}EXISTS (
-    SELECT 1 FROM collection_items movie_watched_filter
-    LEFT JOIN collection_item_tracker_state movie_tracker_state ON movie_tracker_state.item_id = movie_watched_filter.id
-    WHERE movie_watched_filter.username_hash = ?
-      AND ${canonicalOrExactIdentityMatch('movie_watched_filter')}
-      AND movie_watched_filter.list_type = 'tracking'
-      AND movie_watched_filter.content_type = 'movie'
-      AND movie_tracker_state.completed_at IS NOT NULL
-  )`);
-  queryParts.params.push(usernameHash);
-};
+// Status needs one matching tracker. Writes must also rule out a different saved identity on any other list.
+export const trackingTwinId = (
+  source: 'collection_items' | 'source',
+  purpose: 'status' | 'mutation' = 'status'
+): string => `(
+  WITH viewer(username_hash) AS (VALUES (?)),
+  identities(external_provider, external_item_id) AS (
+    SELECT ${source}.external_provider, ${source}.external_item_id
+    UNION ALL
+    SELECT external_provider, external_item_id FROM external_item_identities
+    WHERE username_hash = ${source}.username_hash AND canonical_item_id = ${source}.canonical_item_id
+  ), matches AS (
+    SELECT item.id, item.content_type, item.list_type, item.canonical_item_id
+    FROM viewer JOIN collection_items item ON item.username_hash = viewer.username_hash
+    WHERE item.canonical_item_id = ${source}.canonical_item_id
+    UNION
+    SELECT item.id, item.content_type, item.list_type, item.canonical_item_id
+    FROM identities CROSS JOIN viewer
+    JOIN collection_items item ON item.username_hash = viewer.username_hash
+      AND item.external_provider = identities.external_provider AND item.external_item_id = identities.external_item_id
+    UNION
+    SELECT item.id, item.content_type, item.list_type, item.canonical_item_id
+    FROM identities CROSS JOIN viewer
+    JOIN external_item_identities recipient ON recipient.username_hash = viewer.username_hash
+      AND recipient.external_provider = identities.external_provider AND recipient.external_item_id = identities.external_item_id
+    JOIN collection_items item ON item.username_hash = viewer.username_hash
+      AND item.canonical_item_id = recipient.canonical_item_id
+  )
+  SELECT MIN(id) FROM matches WHERE list_type = 'tracking'
+  HAVING COUNT(*) = 1 AND MIN(content_type) = ${source}.content_type
+    ${
+      purpose === 'mutation'
+        ? `AND (SELECT COUNT(DISTINCT canonical_item_id) FROM (
+      SELECT canonical_item_id FROM matches
+      UNION ALL
+      -- A legacy alias may point at a different item than the saved IMDb canonical it implies.
+      SELECT item.canonical_item_id FROM identities CROSS JOIN viewer
+      JOIN collection_items item ON item.username_hash = viewer.username_hash
+        AND item.canonical_item_id = 'imdb:' || LOWER(identities.external_item_id)
+      WHERE LOWER(identities.external_item_id) GLOB 'tt[0-9]*'
+        AND SUBSTR(identities.external_item_id, 3) NOT GLOB '*[^0-9]*'
+    )) <= 1`
+        : ''
+    }
+)`;
 
-const addTrackingExists = (queryParts: QueryParts, usernameHash: string, exists = true): void => {
-  queryParts.where.push(`${exists ? '' : 'NOT '}EXISTS (
-    SELECT 1 FROM collection_items series_watching_filter
-    WHERE series_watching_filter.username_hash = ?
-      AND ${canonicalOrExactIdentityMatch('series_watching_filter')}
-      AND series_watching_filter.list_type = ?
-  )`);
-  queryParts.params.push(usernameHash, 'tracking');
-};
-
-const addWatchedExists = (queryParts: QueryParts, usernameHash: string, exists = true): void => {
-  queryParts.where.push(`(
-    (${movieContentCondition} AND ${exists ? '' : 'NOT '}EXISTS (
-      SELECT 1 FROM collection_items movie_watched_filter
-      LEFT JOIN collection_item_tracker_state movie_tracker_state ON movie_tracker_state.item_id = movie_watched_filter.id
-      WHERE movie_watched_filter.username_hash = ?
-        AND ${canonicalOrExactIdentityMatch('movie_watched_filter')}
-        AND movie_watched_filter.list_type = 'tracking'
-        AND movie_watched_filter.content_type = 'movie'
-        AND movie_tracker_state.completed_at IS NOT NULL
-    ))
-    OR (${seriesContentCondition} AND ${exists ? '' : 'NOT '}EXISTS (
-      SELECT 1 FROM collection_items series_watching_filter
-      WHERE series_watching_filter.username_hash = ?
-        AND ${canonicalOrExactIdentityMatch('series_watching_filter')}
-        AND series_watching_filter.list_type = 'tracking'
-    ))
-    OR (${bookContentCondition} AND ${exists ? '' : 'NOT '}EXISTS (
-      SELECT 1 FROM collection_items book_finished_filter
-      LEFT JOIN collection_item_tracker_state book_tracker_state ON book_tracker_state.item_id = book_finished_filter.id
-      WHERE book_finished_filter.username_hash = ?
-        AND ${canonicalOrExactIdentityMatch('book_finished_filter')}
-        AND book_finished_filter.list_type = 'tracking'
-        AND book_finished_filter.content_type = 'book'
-        AND book_tracker_state.completed_at IS NOT NULL
-    ))
-    OR (${albumContentCondition} AND ${exists ? '' : 'NOT '}EXISTS (
-      SELECT 1 FROM collection_items album_finished_filter
-      LEFT JOIN collection_item_tracker_state album_tracker_state ON album_tracker_state.item_id = album_finished_filter.id
-      WHERE album_finished_filter.username_hash = ?
-        AND ${canonicalOrExactIdentityMatch('album_finished_filter')}
-        AND album_finished_filter.list_type = 'tracking'
-        AND album_finished_filter.content_type = 'album'
-        AND album_tracker_state.completed_at IS NOT NULL
-    ))
-  )`);
-  queryParts.params.push(usernameHash, usernameHash, usernameHash, usernameHash);
-};
+export const watchedCondition = (source: 'collection_items' | 'source'): string => `EXISTS (
+  SELECT 1 FROM collection_items twin
+  LEFT JOIN collection_item_tracker_state tracker_state ON tracker_state.item_id = twin.id
+  WHERE twin.id = ${trackingTwinId(source)}
+    AND (twin.content_type = 'series' OR tracker_state.completed_at IS NOT NULL)
+)`;
 
 export const canonicalOrExactIdentityMatch = (alias: string): string => `(
   (${alias}.canonical_item_id IS NOT NULL AND ${alias}.canonical_item_id = collection_items.canonical_item_id)
@@ -164,53 +155,35 @@ const addSearchFilter = (queryParts: QueryParts, search: string): void => {
   const lowerSearch = search.trim().toLowerCase();
   if (!lowerSearch) return;
 
-  const likeSearch = `%${escapeLike(lowerSearch)}%`;
+  // JSON searches can exceed SQLite's 50,000-byte LIKE pattern limit. All terms are literal substrings.
   queryParts.where.push(`(
-    collection_items.title_lower LIKE ? ESCAPE '\\'
-    OR LOWER(collection_items.external_item_id) LIKE ? ESCAPE '\\'
-    OR LOWER(collection_items.year) LIKE ? ESCAPE '\\'
-    OR LOWER(collection_items.contributors) LIKE ? ESCAPE '\\'
-    OR LOWER(collection_items.description) LIKE ? ESCAPE '\\'
+    instr(collection_items.title_lower, ?) > 0
+    OR instr(unicode_lower(collection_items.external_item_id), ?) > 0
+    OR instr(unicode_lower(collection_items.year), ?) > 0
+    OR instr(unicode_lower(collection_items.contributors), ?) > 0
+    OR instr(unicode_lower(collection_items.description), ?) > 0
     OR EXISTS (
       SELECT 1 FROM external_item_identities search_identities
       WHERE search_identities.username_hash = collection_items.username_hash
         AND search_identities.canonical_item_id = collection_items.canonical_item_id
-        AND LOWER(search_identities.external_item_id) LIKE ? ESCAPE '\\'
+        AND instr(unicode_lower(search_identities.external_item_id), ?) > 0
     )
     OR EXISTS (
       SELECT 1 FROM collection_item_external_ratings search_ratings
       WHERE search_ratings.item_id = collection_items.id
-        AND LOWER(search_ratings.value) LIKE ? ESCAPE '\\'
+        AND instr(unicode_lower(search_ratings.value), ?) > 0
     )
     OR EXISTS (
       SELECT 1 FROM collection_item_tags search_tags
-      WHERE search_tags.item_id = collection_items.id AND LOWER(search_tags.tag) LIKE ? ESCAPE '\\'
+      WHERE search_tags.item_id = collection_items.id AND instr(unicode_lower(search_tags.tag), ?) > 0
     )
     OR EXISTS (
       SELECT 1 FROM collection_item_genres search_genres
-      WHERE search_genres.item_id = collection_items.id AND LOWER(search_genres.genre) LIKE ? ESCAPE '\\'
+      WHERE search_genres.item_id = collection_items.id AND instr(unicode_lower(search_genres.genre), ?) > 0
     )
   )`);
-  queryParts.params.push(
-    likeSearch,
-    likeSearch,
-    likeSearch,
-    likeSearch,
-    likeSearch,
-    likeSearch,
-    likeSearch,
-    likeSearch,
-    likeSearch
-  );
+  queryParts.params.push(...Array<string>(9).fill(lowerSearch));
 };
-
-const movieContentCondition = `collection_items.content_type = 'movie'`;
-
-const seriesContentCondition = `collection_items.content_type = 'series'`;
-
-const bookContentCondition = `collection_items.content_type = 'book'`;
-
-const albumContentCondition = `collection_items.content_type = 'album'`;
 
 export const buildReadableItemScope = (
   viewerUsernameHash: string,
@@ -307,10 +280,8 @@ const addFilters = (
   addSearchFilter(queryParts, filters.search ?? '');
 
   if (filters.watched !== undefined && viewerUsernameHash && listType !== 'tracking') {
-    const exists = filters.watched;
-    if (filters.type === 'series') addTrackingExists(queryParts, viewerUsernameHash, exists);
-    else if (filters.type === 'movie') addMovieWatchedExists(queryParts, viewerUsernameHash, exists);
-    else addWatchedExists(queryParts, viewerUsernameHash, exists);
+    queryParts.where.push(`${filters.watched ? '' : 'NOT '}${watchedCondition('collection_items')}`);
+    queryParts.params.push(viewerUsernameHash);
   }
   if (filters.completed === true)
     queryParts.where.push(
@@ -335,7 +306,7 @@ const addFilters = (
     queryParts.where.push(`EXISTS (
       SELECT 1 FROM collection_item_tags any_tag_filter
       WHERE any_tag_filter.item_id = collection_items.id
-      AND LOWER(any_tag_filter.tag) IN (${tags.map(() => '?').join(', ')})
+      AND unicode_lower(any_tag_filter.tag) IN (${tags.map(() => '?').join(', ')})
     )`);
     queryParts.params.push(...tags.map((tag) => tag.toLowerCase()));
   }

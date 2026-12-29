@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getDatabase } from '../database';
+import { upsertExternalItemIdentities } from './external-item-identity-repository';
 import {
   copyAlbumToCompletedByExternalId,
   copyAlbumToTrackingByExternalId,
@@ -65,6 +66,38 @@ describe('tracking-music-repository', () => {
     const copied = copyAlbumToTrackingByExternalId(getDatabase(), 'user', sourceOwner, 'musicbrainz', mbid, 'music');
     expect(copied?.plannedYear).toBe(sourceOwner === 'user' ? 2026 : undefined);
   });
+  it('reuses the recipient release for a shared release group and preserves its progress', () => {
+    insertUser('user');
+    insertUser('owner');
+    const db = getDatabase();
+    const group = 'release-group:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    insertAlbumItem('owner', group);
+    upsertExternalItemIdentities(db, 'owner', `musicbrainz:${group}`, 'musicbrainz', group, [
+      { source: 'musicbrainz', id: mbid },
+    ]);
+    insertAlbumItem('user', mbid, 'tracking', { completed: false, progressCurrent: 2, progressTotal: 9 });
+    upsertExternalItemIdentities(db, 'user', `musicbrainz:${mbid}`, 'musicbrainz', mbid);
+    expect(copyAlbumToTrackingByExternalId(db, 'user', 'owner', 'musicbrainz', group, 'music')).toMatchObject({
+      externalItemId: mbid,
+      watchedAt: null,
+      progressCurrent: 2,
+      progressTotal: 9,
+    });
+    expect(markAllMusicAsCompleted(db, 'user', 'owner')).toBe(1);
+    expect(markAllMusicAsCompleted(db, 'user', 'owner')).toBe(0);
+    expect(copyAlbumToCompletedByExternalId(db, 'user', 'owner', 'musicbrainz', group, 'music')).toMatchObject({
+      externalItemId: mbid,
+      watchedAt: expect.any(String),
+      progressCurrent: 2,
+      progressTotal: 9,
+    });
+    expect(markAllMusicAsUncompleted(db, 'user', 'owner')).toBe(1);
+    expect(markAllMusicAsUncompleted(db, 'user', 'owner')).toBe(0);
+    expect(
+      db.prepare('SELECT completed_at, progress_current, progress_total FROM collection_item_tracker_state').all()
+    ).toEqual([{ completed_at: null, progress_current: 2, progress_total: 9 }]);
+  });
+
   it('markAllMusicAsCompleted copies uncompleted music list albums to tracker', () => {
     insertUser('user');
     insertAlbumItem('user', mbid);

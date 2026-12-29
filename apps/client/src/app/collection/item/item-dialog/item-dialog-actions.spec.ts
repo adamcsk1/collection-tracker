@@ -66,6 +66,7 @@ describe('ItemDialogActions', () => {
     fixture.componentRef.setInput('upNext', overrides['upNext'] ?? false);
     fixture.componentRef.setInput('movie', overrides['movie'] ?? true);
     fixture.componentRef.setInput('series', overrides['series'] ?? false);
+    fixture.componentRef.setInput('seasonsLoading', overrides['seasonsLoading'] ?? false);
     fixture.componentRef.setInput('book', overrides['book'] ?? false);
     fixture.componentRef.setInput('album', overrides['album'] ?? false);
     fixture.componentRef.setInput('finished', overrides['finished'] ?? false);
@@ -120,6 +121,12 @@ describe('ItemDialogActions', () => {
     expect(deleteItem).toHaveBeenCalled();
   });
 
+  it('keeps the manual editor out of the menu while the season baseline is loading', () => {
+    createComponent({ tracking: true, movie: false, series: true, seasonsLoading: true });
+    expect(queryButton('item-dialog-manage-series-metadata')).toBeNull();
+    expect(getButton('item-dialog-manage-completed-episodes')).toBeTruthy();
+  });
+
   it('uses the shared menu and maps season metadata selection to its output', () => {
     createComponent({ tracking: true, movie: false, series: true });
     const metadata = vi.fn();
@@ -156,10 +163,20 @@ describe('ItemDialogActions', () => {
     }
   );
 
+  it('waits for a unique tracker before enabling completion undo', async () => {
+    createComponent({ finished: true });
+    const undo = getButton('item-dialog-mark-unfinished');
+    expect(undo.disabled).toBe(true);
+    fixture.componentRef.setInput('inTracking', true);
+    await fixture.whenStable();
+    expect(undo.disabled).toBe(false);
+  });
+
   it('preserves the focused completion and favorite controls when state changes', async () => {
     createComponent();
     const completion = getButton('item-dialog-mark-finished');
     completion.focus();
+    fixture.componentRef.setInput('inTracking', true);
     fixture.componentRef.setInput('finished', true);
     await fixture.whenStable();
     expect(getButton('item-dialog-mark-unfinished')).toBe(completion);

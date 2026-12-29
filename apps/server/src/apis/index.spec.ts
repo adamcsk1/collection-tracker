@@ -95,6 +95,71 @@ describe('registered API contract', () => {
     expect(registeredOperations).toEqual(getDocumentedOperations(getOpenApiDocument()));
   });
 
+  it('accepts only the supported write media type and preserves Fastify JSON validation', async () => {
+    registerAllApis(app);
+    const send = (version: string, payload: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/users/me/tags',
+        headers: { 'content-type': `application/vnd.collection-tracker.write-v${version}+json` },
+        payload,
+      });
+    for (const version of ['1', '2', '3', '5']) expect((await send(version, '[]')).statusCode).toBe(415);
+    expect((await send('4', '[')).statusCode).toBe(400);
+    expect((await send('4', '{"__proto__":{}}')).statusCode).toBe(400);
+    expect((await send('4', '[]')).statusCode).toBe(401);
+  });
+
+  it.each([
+    'tracking/series/all',
+    'omdb/tt1234567/tracking/from-source',
+    'omdb/tt1234567/tracking/completed/from-source',
+  ])('protects the scoped delete route %s independently of direct deletes', async (path) => {
+    registerAllApis(app);
+    const response = await app.inject({ method: 'DELETE', url: `/api/v1/collection-items/${path}` });
+    expect(response.statusCode).toBe(401);
+  });
+
+  it('keeps JSON search fields in sync with GET apart from query-only list encoding', () => {
+    const document = getOpenApiDocument();
+    const parameters = resolveJsonPointer(document, '#/paths/~1collection-items/get/parameters');
+    if (!Array.isArray(parameters)) throw new Error('Missing collection search parameters');
+    const fields = parameters.map(asRecord).filter((parameter) => parameter.name !== 'listFormat');
+    expect(resolveJsonPointer(document, '#/components/schemas/CollectionItemsSearchRequest/properties')).toEqual(
+      Object.fromEntries(fields.map((parameter) => [parameter.name, parameter.schema]))
+    );
+  });
+
+  it('requires authentication and limits JSON searches to 1 MiB', async () => {
+    registerAllApis(app);
+    const search = (text: string) =>
+      app.inject({ method: 'POST', url: '/api/v1/collection-items/search', payload: { search: text } });
+    expect((await search('movie')).statusCode).toBe(401);
+    const oversized = await search('x'.repeat(1024 * 1024));
+    expect(oversized.statusCode).toBe(413);
+    expect(oversized.headers['content-type']).toContain('application/problem+json');
+  });
+
+  it('requires authentication and limits JSON identity lookups to 1 MiB', async () => {
+    registerAllApis(app);
+    const lookup = (externalIdentityId: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/collection-items/exists',
+        payload: { externalIdentitySource: 'omdb', externalIdentityId },
+      });
+    expect((await lookup('catalog/1')).statusCode).toBe(401);
+    expect((await lookup('x'.repeat(1024 * 1024))).statusCode).toBe(413);
+    const invalid = await app.inject({
+      method: 'POST',
+      url: '/api/v1/collection-items/exists',
+      headers: { 'content-type': 'application/json' },
+      payload: '{"externalIds":[',
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.headers['content-type']).toContain('application/problem+json');
+  });
+
   it('requires authentication for personal year activity', async () => {
     registerAllApis(app);
     await app.ready();
@@ -114,6 +179,7 @@ describe('registered API contract', () => {
       if (typeof candidate.operationId === 'string') operationIds.push(candidate.operationId);
     });
 
+    expect(operationIds).toHaveLength(getDocumentedOperations(document).size);
     expect(new Set(operationIds).size).toBe(operationIds.length);
   });
 

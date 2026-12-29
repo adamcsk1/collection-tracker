@@ -2,7 +2,12 @@ openapi: 3.1.0
 info:
   title: Collection Tracker API
   version: 1.0.0
-  description: REST API for the Collection Tracker server.
+  description: >-
+    REST API for the Collection Tracker server. Optional owner codes must be supplied once and cannot be blank;
+    only omission defaults to the caller. Invalid or repeated collection list scopes return `400`.
+    MCP data writes require the write contract advertised by `/health`.
+    They use `Content-Type: application/vnd.collection-tracker.write-v4+json` even when there is no body.
+    Payloads use the same schema as `application/json`. Unsupported media types return `415` before the handler runs.
 
 servers:
   - url: '{scheme}://{host}{basePath}/api/v1'
@@ -125,6 +130,10 @@ components:
             $ref: '#/components/schemas/ProblemDetails'
 
   schemas:
+    OwnerShareCode:
+      type: string
+      pattern: '\S'
+
     ProblemDetails:
       type: object
       description: RFC 9457 Problem Details generated for every JSON error response.
@@ -298,7 +307,7 @@ components:
         accessToken:
           type: string
 
-    UserSettingsResponse:
+    UserSettingsInput:
       type: object
       properties:
         theme:
@@ -315,7 +324,10 @@ components:
           enum: [en]
         defaultCollectionOwners:
           type: array
-          description: Incoming collection owners selected by default for exact list and content scopes. Omitted scopes use the caller's own collection.
+          description: >-
+            Complete replacement set of incoming collection owners for exact list and content scopes. Each scope
+            requires current Add permission. Losing that permission, including by deletion or movement of the last
+            individually shared item, removes the default. Omitted scopes use the caller's own collection.
           items:
             $ref: '#/components/schemas/CollectionOwnerDefault'
         collectionListDisplayPreferences:
@@ -323,16 +335,27 @@ components:
         collectionFeaturePreferences:
           $ref: '#/components/schemas/CollectionFeaturePreferences'
 
+    UserSettingsResponse:
+      allOf:
+        - $ref: '#/components/schemas/UserSettingsInput'
+        - type: object
+          properties:
+            collectionFeaturePreferences:
+              type: object
+              required: [music]
+
     CollectionFeaturePreferences:
       type: object
       description: Collection features shown in navigation and connected actions. All features are enabled when omitted.
-      required: [books, music, wishlist, upNext, tracking]
+      required: [books, wishlist, upNext, tracking]
       additionalProperties: false
       properties:
         books:
           type: boolean
         music:
           type: boolean
+          default: true
+          description: Defaults to true for older settings and version 11 exports that omit this field.
         wishlist:
           type: boolean
         upNext:
@@ -371,6 +394,11 @@ components:
               const: book
         - properties:
             listType:
+              const: music
+            contentType:
+              const: album
+        - properties:
+            listType:
               enum: [wishlist, up-next, tracking]
             contentType:
               enum: [movie, series, book, album]
@@ -395,37 +423,20 @@ components:
           description: Indicates whether the configured Ollama host is reachable and the configured language and embedding models are available.
 
     UserSettingsRequest:
-      type: object
-      properties:
-        theme:
-          type: string
-          enum: [system, dark, light]
-        animatedBackground:
-          type: boolean
-        backgroundAnimation:
-          type: boolean
-        language:
-          type: string
-          enum: [en]
-        defaultCollectionOwners:
-          type: array
-          description: Complete replacement set of incoming collection owners selected by default for exact list and content scopes. Each scope requires current Add permission.
-          items:
-            $ref: '#/components/schemas/CollectionOwnerDefault'
-        collectionListDisplayPreferences:
-          $ref: '#/components/schemas/CollectionListDisplayPreferences'
-        collectionFeaturePreferences:
-          $ref: '#/components/schemas/CollectionFeaturePreferences'
-        fromLogin:
-          type: boolean
-          description: When true, language and theme are only initialized if the user has not already stored those settings.
+      allOf:
+        - $ref: '#/components/schemas/UserSettingsInput'
+        - type: object
+          properties:
+            fromLogin:
+              type: boolean
+              description: When true, language and theme are only initialized if the user has not already stored those settings.
 
     UserShareGrant:
       type: object
       unevaluatedProperties: false
       description: >-
         Permissions for one list/content scope. Valid combinations follow collection rules: `library` supports movie
-        and series, `books` supports book, and `wishlist`, `up-next`, and `tracking` support all content types.
+        and series, `books` supports book, `music` supports album, and `wishlist`, `up-next`, and `tracking` support all content types.
         Create, update, or delete permission also implies read permission when stored.
       required: [listType, contentType, canRead, canCreate, canUpdate, canDelete, readMode]
       oneOf:
@@ -440,6 +451,11 @@ components:
               const: books
             contentType:
               const: book
+        - properties:
+            listType:
+              const: music
+            contentType:
+              const: album
         - properties:
             listType:
               type: string
@@ -713,7 +729,9 @@ components:
           multipleOf: 0.1
         hash:
           type: string
-          description: SHA-512 hash of the structured item content.
+          description: >-
+            Opaque concurrency hash. For tracking items this includes the physical row and the progress revision,
+            including seasons and completed episodes. Use the latest returned hash for edits and removal.
         actors:
           type: string
         plot:
@@ -737,7 +755,9 @@ components:
           type: boolean
           description: >-
             Whether the authenticated viewer has a completed tracking twin for this ownership item
-            (movies, books, and albums).
+            (movies, books, and albums). A twin must match by canonical ID, external ID or alias without
+            ambiguity and have the same media type. Shared create and update responses use the viewer's
+            completion status, not the owner's. For non-series tracking rows, this reflects the row's own completion.
         watchedAt:
           type: ['string', 'null']
           description: Timestamp when a tracker item was completed. For series this is set only while completed.
@@ -755,6 +775,9 @@ components:
 
     CollectionItemChange:
       type: object
+      description: >-
+        Creates and edits use the same field limits as backups. Text lengths count Unicode code points.
+        For routing, primary and alias IDs must also fit 512 UTF-16 code units before and after normalization.
       required:
         [
           image,
@@ -776,32 +799,45 @@ components:
       properties:
         image:
           type: string
+          maxLength: 8192
         title:
           type: string
+          maxLength: 1024
         genre:
           type: array
+          maxItems: 100
           items:
             type: string
+            maxLength: 256
         IMDbId:
           type: string
+          maxLength: 512
           description: Legacy IMDb-compatible identifier. For OMDb-backed items this matches `externalItemId`.
         externalProvider:
           type: string
           enum: [omdb, openlibrary, musicbrainz]
         externalItemId:
           type: string
+          maxLength: 512
+          description: >-
+            The normalized ID must be usable as one encoded path parameter. Compound IDs such as `catalog/123`
+            are valid. Empty, `.` and `..` path segments, backslashes and control characters are invalid.
         externalIds:
           type: array
+          maxItems: 200000
           description: Optional cross-provider identifiers known for this item. Used as duplicate-check evidence.
           items:
             $ref: '#/components/schemas/ExternalItemIdentity'
         tags:
           type: array
+          maxItems: 100
           items:
             type: string
+            maxLength: 256
         year:
-          type: ['string', 'null']
-          description: Release year or year interval such as `2026-2028` or `2027-`.
+          type: ['string', 'number', 'null']
+          maxLength: 64
+          description: Release year or year interval such as `2026-2028` or `2027-`. Numeric years are returned as strings.
         plannedYear:
           type: ['integer', 'null']
           minimum: 1000
@@ -809,10 +845,13 @@ components:
           description: Optional planned consumption year. Omit to preserve on update; null clears it.
         rate:
           type: string
+          maxLength: 64
         rottenTomatoesRate:
           type: string
+          maxLength: 64
         metacriticRate:
           type: string
+          maxLength: 64
         userRate:
           type: ['number', 'null']
           minimum: 0
@@ -820,8 +859,10 @@ components:
           multipleOf: 0.1
         actors:
           type: string
+          maxLength: 16384
         plot:
           type: string
+          maxLength: 65536
         contentType:
           type: string
           enum: [movie, series, book, album]
@@ -833,11 +874,11 @@ components:
         progressCurrent:
           type: ['integer', 'null']
           minimum: 0
-          description: Optional book reading progress (pages read) on tracking items.
+          description: Optional book or album progress. Cannot exceed the total when both are given.
         progressTotal:
           type: ['integer', 'null']
           minimum: 1
-          description: Optional book total pages on tracking items.
+          description: Optional total pages or tracks. Only changes to progress recalculate completion.
 
     CollectionItemsResponse:
       type: object
@@ -865,6 +906,7 @@ components:
             nextCursor:
               type: string
               minLength: 1
+              maxLength: 9216
         - type: object
           required: [limit, hasMore, nextCursor]
           additionalProperties: false
@@ -877,6 +919,37 @@ components:
               const: false
             nextCursor:
               type: 'null'
+
+    CollectionItemsSearchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        activityYear: { type: integer, minimum: 1000, maximum: 9999 }
+        activityStatus: { type: string, enum: [planned, completed, inProgress] }
+        activityMonth: { type: integer, minimum: 1, maximum: 12 }
+        cursor: { type: string, minLength: 1, maxLength: 9216 }
+        limit: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        search: { type: string }
+        tags: { type: array, maxItems: 100, items: { type: string } }
+        genres: { type: array, maxItems: 100, items: { type: string } }
+        tagMode: { type: string, enum: [any, all], default: any }
+        type: { type: string, enum: [movie, series, book, album] }
+        favorite: { type: boolean }
+        watched: { type: boolean }
+        completed: { type: boolean }
+        shared: { type: string, enum: [mine, shared] }
+        listType: { type: string, enum: [library, up-next, wishlist, tracking, books, music], default: library }
+        orderBy: { type: string, enum: [createdAt, alphabet], default: createdAt }
+        orderDirection: { type: string, enum: [asc, desc], default: desc }
+      dependentRequired:
+        activityYear: [activityStatus]
+        activityStatus: [activityYear]
+      if:
+        required: [activityMonth]
+      then:
+        required: [activityStatus]
+        properties:
+          activityStatus: { const: completed }
 
     CollectionMatchedItemsRequest:
       type: object
@@ -891,7 +964,7 @@ components:
         cursor:
           type: string
           minLength: 1
-          maxLength: 4096
+          maxLength: 9216
           description: Opaque signed cursor returned in the preceding response.
         limit:
           type: integer
@@ -922,6 +995,7 @@ components:
               enum: [movie, series, book, album]
             watched:
               type: boolean
+              description: Matches the viewer's completed tracking twins or, for series, any tracked twin. Includes unambiguous aliases.
             completed:
               type: boolean
             favorite:
@@ -973,6 +1047,29 @@ components:
           items:
             type: string
 
+    CollectionItemExistsRequest:
+      type: object
+      required: [externalIdentitySource, externalIdentityId]
+      additionalProperties: false
+      properties:
+        externalIdentitySource:
+          type: string
+          enum: [omdb, openlibrary, musicbrainz, imdb, isbn]
+        externalIdentityId:
+          type: string
+          maxLength: 512
+        externalIds:
+          type: array
+          maxItems: 6000
+          items:
+            $ref: '#/components/schemas/ExternalItemIdentity'
+        ownerShareCode:
+          $ref: '#/components/schemas/OwnerShareCode'
+        listType:
+          type: string
+          enum: [library, up-next, wishlist, tracking, books, music]
+          default: library
+
     CollectionItemExistsResponse:
       type: object
       required: [exists]
@@ -981,7 +1078,7 @@ components:
           type: boolean
         hash:
           type: string
-          description: Content hash of the existing item, when it exists.
+          description: Current concurrency hash for the selected item, including tracking progress when applicable.
 
     BackgroundImagesResponse:
       type: object
@@ -1228,7 +1325,7 @@ components:
         - type: object
           properties:
             targetOwnerShareCode:
-              type: string
+              $ref: '#/components/schemas/OwnerShareCode'
               description: >-
                 Optional owner share code to create the item in that owner's target list/content scope. The caller must
                 have create permission for the exact `listType` and `contentType`. Defaults to the authenticated user.
@@ -1255,7 +1352,7 @@ components:
           properties:
             hash:
               type: string
-              description: Current SHA-512 hash of the item. Must match the stored hash.
+              description: Current item hash from the API. A changed or replaced tracker returns `409`.
 
     ChangeResponse:
       type: object
@@ -1341,12 +1438,16 @@ components:
           items:
             type: string
             maxLength: 1024
-          description: Optional per-episode titles.
+          description: Optional titles in episode order, each up to 1,024 Unicode code points. Use an empty string for an untitled episode.
 
     TrackingSeasonsRequest:
       type: object
-      required: [seasons]
+      required: [hash, seasons]
       properties:
+        hash:
+          type: string
+          minLength: 1
+          description: The item.hash returned with the seasons used as the editing baseline.
         seasons:
           type: array
           items:
@@ -1354,7 +1455,7 @@ components:
 
     TrackingSeasonsResponse:
       type: object
-      required: [seasons]
+      required: [seasons, item]
       properties:
         seasons:
           type: array
@@ -1362,7 +1463,7 @@ components:
             $ref: '#/components/schemas/TrackingSeason'
         item:
           $ref: '#/components/schemas/CollectionItem'
-          description: Updated collection item when this response is returned from a mutating endpoint.
+          description: The current tracker, including the hash for the next edit.
 
     TrackingCompletedEpisode:
       type: object
@@ -1379,8 +1480,12 @@ components:
 
     TrackingCompletedEpisodesRequest:
       type: object
-      required: [completedEpisodes]
+      required: [hash, completedEpisodes]
       properties:
+        hash:
+          type: string
+          minLength: 1
+          description: The item.hash returned with the episode list used as the editing baseline.
         completedEpisodes:
           type: array
           items:
@@ -1388,7 +1493,7 @@ components:
 
     TrackingCompletedEpisodesResponse:
       type: object
-      required: [completedEpisodes, lastCompletedEpisode]
+      required: [completedEpisodes, lastCompletedEpisode, item]
       properties:
         completedEpisodes:
           type: array
@@ -1404,7 +1509,7 @@ components:
               type: integer
         item:
           $ref: '#/components/schemas/CollectionItem'
-          description: Updated collection item when this response is returned from a mutating endpoint.
+          description: The current tracker, including the hash for the next edit.
 
     ExternalMetadataItem:
       type: object
@@ -1460,6 +1565,7 @@ components:
         id:
           type: string
           maxLength: 512
+          description: Collection aliases must fit 512 UTF-16 code units before and after normalization, including IMDb lowercasing.
 
     ExternalMetadataSearchResponse:
       type: object
@@ -1530,12 +1636,10 @@ components:
       properties:
         tag:
           type: string
-          maxLength: 256
           examples:
             - '#example'
         color:
           type: ['string', 'null']
-          maxLength: 64
           examples:
             - '#112233'
         useForImageBorder:
@@ -1545,12 +1649,27 @@ components:
         useForImageBadge:
           type: boolean
         weight:
-          type: integer
+          type: number
 
     TagManagementResponse:
       type: array
       items:
         $ref: '#/components/schemas/TagManagement'
+
+    TagManagementWrite:
+      type: array
+      maxItems: 1000
+      items:
+        allOf:
+          - $ref: '#/components/schemas/TagManagement'
+          - type: object
+            properties:
+              tag:
+                type: string
+                maxLength: 256
+              color:
+                type: ['string', 'null']
+                maxLength: 64
 
     RenameTagRequest:
       type: object
@@ -1562,6 +1681,7 @@ components:
             - '#old'
         newTag:
           type: string
+          maxLength: 256
           examples:
             - '#new'
 
@@ -1577,6 +1697,8 @@ components:
 
     ExportResponse:
       type: object
+      allOf:
+        - $ref: '#/components/schemas/ImportRequest'
       required: [type, version, userSettings, collectionItems, tagManagement, trackingData]
       properties:
         type:
@@ -1639,8 +1761,8 @@ components:
           maxLength: 1024
         titleLower:
           type: string
-          maxLength: 1024
-          description: Optional cached lowercase title included by exported documents and ignored during import.
+          maxLength: 2048
+          description: Optional cache ignored during import. Lowercasing the title can double its length.
         genre:
           type: array
           maxItems: 100
@@ -1659,6 +1781,11 @@ components:
         year:
           type: ['string', 'null']
           maxLength: 64
+        plannedYear:
+          type: ['integer', 'null']
+          minimum: 1000
+          maximum: 9999
+          description: Optional planned consumption year for this list entry.
         rate:
           type: string
           maxLength: 64
@@ -1687,21 +1814,21 @@ components:
         externalItemId:
           type: string
           maxLength: 512
-          description: Provider-specific canonical item ID.
+          description: Provider-specific item ID. The same path rules apply as for creation.
         externalIds:
           type: array
-          maxItems: 20
-          description: Optional cross-provider identifiers known for this item.
+          maxItems: 200000
+          description: The backup may contain at most 200,000 externalIds entries across all items, both as submitted and after normalization across list copies.
           items:
             $ref: '#/components/schemas/ExternalItemIdentity'
         canonicalItemId:
           type: string
           maxLength: 1024
-          description: Optional local canonical identity preserved from exports.
+          description: Optional local canonical identity. It must match one of the item's normalized identities.
         hash:
           type: string
           maxLength: 128
-          description: Optional exported content hash ignored during import.
+          description: Optional exported concurrency hash. Ignored during import.
         listType:
           type: string
           description: >-
@@ -1710,6 +1837,7 @@ components:
         watchedAt:
           type: ['string', 'null']
           maxLength: 64
+          description: Movies, books and albums keep this date or null. Series completion is reconciled with the imported episodes.
         ownerShareCode:
           type: string
           maxLength: 256
@@ -1717,7 +1845,7 @@ components:
         progressCurrent:
           type: ['integer', 'null']
           minimum: 0
-          description: Optional in-progress value for tracking items (for example book pages read).
+          description: Optional progress for tracking items. Cannot exceed the total when both are given.
         progressTotal:
           type: ['integer', 'null']
           minimum: 1
@@ -1746,23 +1874,20 @@ components:
       required: [userSettings, collectionItems, tagManagement, trackingData]
       properties:
         userSettings:
-          $ref: '#/components/schemas/UserSettingsResponse'
+          $ref: '#/components/schemas/UserSettingsInput'
         collectionItems:
           type: array
           maxItems: 10000
           items:
             $ref: '#/components/schemas/ImportCollectionItem'
         tagManagement:
-          type: array
-          maxItems: 1000
-          items:
-            $ref: '#/components/schemas/TagManagement'
+          $ref: '#/components/schemas/TagManagementWrite'
         trackingData:
           type: object
           maxProperties: 10000
-          description: Tracking list data keyed by encoded provider identity, formatted as provider/externalItemId.
+          description: Season and episode data for tracked series only, keyed by percent-encoded provider/externalItemId.
           propertyNames:
-            maxLength: 2048
+            maxLength: 4673
           additionalProperties:
             type: object
             required: [seasons, completedEpisodes]
@@ -1957,6 +2082,20 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/TrackingSeasonsResponse'
+    RefreshTrackingSeasonsEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          allOf:
+            - $ref: '#/components/schemas/TrackingSeasonsResponse'
+            - type: object
+              required: [completedEpisodes]
+              properties:
+                completedEpisodes:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TrackingCompletedEpisode'
     TrackingCompletedEpisodesEnvelope:
       type: object
       required: [data]
@@ -2051,11 +2190,19 @@ paths:
     get:
       operationId: getHealth
       summary: Server health check
+      description: >-
+        The automatic HEAD response exposes the same write contract header without collecting diagnostics.
+        This check uses the health rate limit and requires no credentials.
       security: []
       tags: [Public]
       responses:
         '200':
           description: Aggregate server health status. Detailed diagnostics require authentication.
+          headers:
+            X-Tracker-Write-Contract:
+              description: Write semantics supported by this server. MCP requires an exact match before data mutations.
+              required: true
+              schema: { type: string, const: '4' }
           content:
             application/json:
               schema:
@@ -2259,6 +2406,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2296,6 +2445,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2330,9 +2481,10 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &profileWrite
             schema:
               $ref: '#/components/schemas/UserProfileRequest'
+          application/vnd.collection-tracker.write-v4+json: *profileWrite
       responses:
         '200':
           description: Updated profile.
@@ -2366,9 +2518,10 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &avatarWrite
             schema:
               $ref: '#/components/schemas/UserAvatarRequest'
+          application/vnd.collection-tracker.write-v4+json: *avatarWrite
       responses:
         '200':
           description: Updated profile with a new avatar revision.
@@ -2410,6 +2563,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2479,9 +2634,10 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &settingsWrite
             schema:
               $ref: '#/components/schemas/UserSettingsRequest'
+          application/vnd.collection-tracker.write-v4+json: *settingsWrite
       responses:
         '200':
           description: Merged settings after update.
@@ -2532,7 +2688,7 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &shareWrite
             schema:
               type: object
               additionalProperties: false
@@ -2545,6 +2701,7 @@ paths:
                   type: array
                   items:
                     $ref: '#/components/schemas/UserShareGrant'
+          application/vnd.collection-tracker.write-v4+json: *shareWrite
       responses:
         '204':
           description: Share saved.
@@ -2587,6 +2744,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2614,6 +2773,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2625,12 +2786,17 @@ paths:
       summary: Search collection items
       description: >-
         Returns caller-owned and exactly readable shared items. `listType` defaults to `library`; that view folds the
-        `books` list into library results, while `type=book` selects folded books and movie/series filters select the
-        physical `library` list. Explicit `listType=books` addresses only the books list.
+        `books` and `music` lists into library results. Use `type=book` or `type=album` for those media, or a
+        movie/series filter for the physical `library` list. Explicit `listType=books` or `listType=music` selects only that list.
+        For library status filters, tracking twins include unambiguous aliases from either account. Ambiguous
+        or cross-type matches do not count as tracked.
         Supplying both `activityYear` and `activityStatus` selects personal activity across lists instead of the
         normal list/shared scope. Other search, media, tag, genre, favorite and completion filters still apply.
         Plans are deduplicated by canonical or exact identity after filters. Completed and current-progress results
         use personal tracking entries. Cursors are bound to all activity filters.
+        Text search and tag and genre filters use Unicode lowercasing, as do suggestions and statistics.
+        For long filters or cursors use `searchItemsByFilters`. MCP switches to that read-only POST automatically
+        when the encoded URL exceeds 8,000 characters.
       tags: [Collection]
       parameters:
         - name: activityYear
@@ -2652,7 +2818,7 @@ paths:
           schema:
             type: string
             minLength: 1
-            maxLength: 4096
+            maxLength: 9216
         - name: limit
           in: query
           schema:
@@ -2664,11 +2830,17 @@ paths:
           in: query
           schema:
             type: string
+        - name: listFormat
+          in: query
+          description: >-
+            Use `repeated` for one literal tag or genre per query parameter, including commas. If omitted, each
+            parameter is also split at commas. MCP sets this automatically for array arguments.
+          schema: { type: string, enum: [repeated] }
         - name: tags
           in: query
-          description: Comma-separated or repeated custom tags. Repeated values are combined. Maximum 100 values.
+          description: Custom tags. Use `listFormat=repeated` for literal commas. Maximum 100 values.
           style: form
-          explode: false
+          explode: true
           schema:
             type: array
             maxItems: 100
@@ -2676,9 +2848,9 @@ paths:
               type: string
         - name: genres
           in: query
-          description: Comma-separated or repeated genres. Repeated values are combined. Maximum 100 values.
+          description: Genres. Use `listFormat=repeated` for literal commas. Maximum 100 values.
           style: form
-          explode: false
+          explode: true
           schema:
             type: array
             maxItems: 100
@@ -2701,6 +2873,7 @@ paths:
             type: boolean
         - name: watched
           in: query
+          description: Matches the viewer's completed tracking twins or, for series, any tracked twin. Ignored for the tracking list.
           schema:
             type: boolean
         - name: completed
@@ -2757,13 +2930,21 @@ paths:
         tags. Optionally pass `targetOwnerShareCode` to create in another owner's list when exact create permission
         exists. `library` stores movies and series; `books` stores owned books; `music` stores owned albums; and
         `wishlist`, `up-next`, and `tracking` accept all content types. Favorites are allowed only on ownership lists.
+        For a shared ownership list, `watched` reflects your own tracking status.
+        Empty, unsafe or malformed provider aliases return `400`; the server never silently discards them.
+        Primary IDs or aliases that match different saved identities across the owner's lists return `409`.
+        New IMDb evidence can upgrade one saved identity across lists even when supplied with work or group metadata.
+        Initial series metadata never overwrites saved seasons, restores cleared seasons or follows a changed or replaced tracker.
+        Revoking create permission or read access to that series while metadata loads skips initialization
+        without undoing creation. The returned hash includes any initial seasons saved for the original series.
       tags: [Collection]
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &itemCreate
             schema:
               $ref: '#/components/schemas/CreateRequest'
+          application/vnd.collection-tracker.write-v4+json: *itemCreate
       responses:
         '200':
           description: Item created.
@@ -2790,6 +2971,45 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /collection-items/search:
+    post:
+      operationId: searchItemsByFilters
+      summary: Search collection items using JSON filters
+      description: >-
+        Read-only equivalent of `searchItems` with the same permissions, filters, ordering and signed cursors.
+        Send all fields, including `limit` and `cursor`, in one JSON object (up to 1 MiB) without query parameters.
+        Each `tags` or `genres` entry is a literal value, including commas. Omit `listFormat`.
+        Provide `activityYear` and `activityStatus` together. Only `completed` accepts `activityMonth`.
+        Continue a GET or POST page with its `nextCursor` and the same filters and order.
+      tags: [Collection]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionItemsSearchRequest'
+      responses:
+        '200':
+          description: Filtered collection result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionItemsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /collection-items/matches:
     post:
       operationId: getMatchedItems
@@ -2797,6 +3017,8 @@ paths:
       description: >-
         Returns caller-owned and readable shared items ordered by each item's first rank in `identities`. Pagination
         preserves that rank order. General collection `orderBy` and `orderDirection` controls are not supported here.
+        Text search and tag and genre filters use the same Unicode lowercasing as `searchItems`.
+        Each ID must fit 512 UTF-16 code units before and after normalization. Invalid ISBNs and Open Library IDs return `400`.
       tags: [Collection]
       requestBody:
         required: true
@@ -2830,7 +3052,7 @@ paths:
     get:
       operationId: getItemSearchSuggestions
       summary: Get item search suggestions
-      description: Returns suggestions from caller-owned items and exact readable shared scopes in the selected list.
+      description: Matches text using Unicode lowercasing in caller-owned and exactly readable shared items in the selected list.
       tags: [Collection]
       parameters:
         - name: query
@@ -2869,6 +3091,12 @@ paths:
     get:
       operationId: itemExists
       summary: Check whether an external metadata item already exists
+      description: >-
+        The exact provider and item ID take precedence. Otherwise the server checks all canonical candidates
+        from creation, including saved aliases even when a new IMDb ID is supplied. Invalid ISBNs, Open Library IDs and unsafe
+        path segments return `400`, including in the optional aliases. IDs must fit 512 UTF-16 code units before
+        and after normalization. For long IDs or multiple aliases, use
+        `itemExistsByIdentities` to avoid HTTP request-line limits.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -2884,10 +3112,11 @@ paths:
           description: External identity ID. Required with `externalIdentitySource`.
           schema:
             type: string
+            maxLength: 512
         - name: externalIds
           in: query
           required: false
-          description: 'JSON array of `{ "source": string, "id": string }` identities used to resolve cross-provider duplicates locally.'
+          description: 'JSON array of up to 6000 `{ "source": string, "id": string }` identities used to resolve cross-provider duplicates locally.'
           schema:
             type: string
         - name: ownerShareCode
@@ -2895,7 +3124,7 @@ paths:
           required: false
           description: Owner share code whose selected list should be checked. The caller needs read permission for the matching content scope. Defaults to the authenticated user.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
         - name: listType
           in: query
           required: false
@@ -2919,6 +3148,45 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    post:
+      operationId: itemExistsByIdentities
+      summary: Check for an item using a JSON identity and aliases
+      description: >-
+        Read-only equivalent of `itemExists`. Send all fields in the JSON body (up to 1 MiB) and `externalIds` as
+        an array. The exact provider and item ID take precedence over all canonical candidates from creation.
+        New IMDb evidence does not hide a saved alias. IDs must fit 512 UTF-16 code units before and after
+        normalization. Invalid ISBNs, Open Library IDs and
+        unsafe path segments return `400`. The caller needs read access to the matching item. Omit `ownerShareCode`
+        to check the caller's own list.
+      tags: [Collection]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionItemExistsRequest'
+      responses:
+        '200':
+          description: Existing item status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionItemExistsEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2952,13 +3220,18 @@ paths:
     post:
       operationId: markAllMoviesAsCompleted
       summary: Mark all movies as completed
-      description: Copies every uncompleted movie in the selected library into the authenticated user's tracking. When `ownerShareCode` is provided, the selected shared library requires read permission and the shared owner's items are not modified.
+      description: >-
+        Completes unfinished movie tracking entries and creates missing ones for the selected library. Already
+        completed movies keep their dates and are not counted. With `ownerShareCode`, only readable movies in the
+        shared library are included. Matching skips cross-type matches and aliases joining different saved
+        identities across the caller's lists. Oversized or invalid legacy items are not copied to new trackers.
+        The shared owner's items are not modified.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using an incoming shared library as the source.
       responses:
         '200':
@@ -2975,6 +3248,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2984,13 +3259,18 @@ paths:
     post:
       operationId: markAllMoviesAsUncompleted
       summary: Mark all movies as uncompleted
-      description: Removes authenticated-user tracking copies that correspond to movies in the selected library. When `ownerShareCode` is provided, the selected shared library requires read permission and the shared owner's items are not modified.
+      description: >-
+        Removes the caller's completed movie trackers that match movies in the selected library, including by alias.
+        Aliases joining different saved identities across the caller's lists are skipped, even if only one is tracked.
+        This includes a legacy alias that points to a different item than the saved IMDb ID it implies.
+        With `ownerShareCode`, only readable movies in that library are considered.
+        The shared owner's items are not modified.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using an incoming shared library as the source.
       responses:
         '200':
@@ -2999,12 +3279,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3014,27 +3298,45 @@ paths:
     post:
       operationId: markAllSeriesAsCompleted
       summary: Mark all series as completed
-      description: Copies every untracked series in the selected library into the authenticated user's tracking, fetches season metadata from the configured external metadata provider only for newly added series, and marks all available episodes completed for matching tracker items. When `ownerShareCode` is provided, the selected shared library requires read permission and the shared owner's items are not modified.
+      description: >-
+        Copies untracked series from the selected library into the caller's tracking and fetches seasons for new copies.
+        Seasons saved during the fetch take precedence over the initial metadata. Trackers added, replaced or
+        given a different provider or external ID during the fetch are not completed by this request.
+        Oversized or invalid legacy items are not copied to new trackers. The request skips trackers with watched episodes
+        outside available seasons or any progress edits or explicit clears since the initial snapshot, even
+        when the final progress is empty.
+        Marks all available episodes completed for the caller's tracked series, including tracking-only series.
+        Already completed series keep their hash and completion date. If all episodes are complete but the date
+        is missing, the request sets it and counts the series as changed.
+        With `ownerShareCode`, only series uniquely matching readable items in the selected library, including
+        by alias, are affected. Aliases joining different saved identities across the caller's lists are skipped.
+        The shared owner's items are not modified.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using an incoming shared library as the source.
       responses:
         '200':
-          description: Number of tracking items newly tracked and number with changed progress.
+          description: >-
+            `trackedCount` counts copies inserted before metadata loading. `progressChangedCount` counts only
+            series whose episode progress or completion status this request changed.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/MarkAllSeriesCompletedEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3044,27 +3346,36 @@ paths:
     post:
       operationId: markAllSeriesAsUncompleted
       summary: Mark all series as uncompleted
-      description: Clears completed episode progress for authenticated-user tracking items that correspond to series in the selected library. Tracking items and season metadata are kept. When `ownerShareCode` is provided, the selected shared library requires read permission and the shared owner's items are not modified.
+      description: >-
+        Clears completed episodes and completion dates for the caller's tracked series, including tracking-only series.
+        This cancels pending completion and advances the tracker hash even for an already empty series.
+        With `ownerShareCode`, only series uniquely matching readable items in the selected library, including
+        by alias, are affected. Aliases joining different saved identities across the caller's lists are skipped.
+        Tracking items, season metadata, other media and the shared owner's items are kept.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using an incoming shared library as the source.
       responses:
         '200':
-          description: Number of items that were updated.
+          description: Number of series that had completed episodes or a completion date cleared.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3075,16 +3386,17 @@ paths:
       operationId: markAllBooksAsCompleted
       summary: Mark all books as completed
       description: >-
-        Copies every uncompleted book from the selected owner's books list into the authenticated user's tracking as
-        completed. When `ownerShareCode` is provided, the exact `books`/`book` scope requires read permission and the
-        shared owner's items are not modified.
+        Completes the caller's trackers for books in the selected books list and adds missing trackers. ISBN aliases
+        reuse existing progress, matches ambiguous across the caller's lists are skipped, and completed books keep their dates and are not
+        counted. When `ownerShareCode` is provided, the exact `books`/`book` scope requires read permission and the
+        shared owner's items are not modified. Oversized or invalid legacy items are not copied to new trackers.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           required: false
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using a readable shared books scope as the source.
       responses:
         '200':
@@ -3093,12 +3405,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3110,7 +3426,8 @@ paths:
       summary: Mark all books as uncompleted
       description: >-
         Clears completed status for authenticated-user tracking books corresponding to books in the selected owner's
-        books list. Tracking items are kept. When `ownerShareCode` is provided, the exact `books`/`book` scope requires
+        books list, including by ISBN alias. Matches ambiguous across the caller's lists are skipped. Tracking items and progress are kept.
+        When `ownerShareCode` is provided, the exact `books`/`book` scope requires
         read permission and the shared owner's items are not modified.
       tags: [Collection]
       parameters:
@@ -3118,7 +3435,7 @@ paths:
           in: query
           required: false
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using a readable shared books scope as the source.
       responses:
         '200':
@@ -3127,12 +3444,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3143,16 +3464,17 @@ paths:
       operationId: markAllMusicAsCompleted
       summary: Mark all albums as completed
       description: >-
-        Copies every uncompleted album from the selected owner's music list into the authenticated user's tracking as
-        completed. When `ownerShareCode` is provided, the exact `music`/`album` scope requires read permission and the
-        shared owner's items are not modified.
+        Completes the caller's trackers for albums in the selected music list and adds missing trackers. Release aliases
+        reuse existing progress, matches ambiguous across the caller's lists are skipped, and completed albums keep their dates and are not
+        counted. When `ownerShareCode` is provided, the exact `music`/`album` scope requires read permission and the
+        shared owner's items are not modified. Oversized or invalid legacy items are not copied to new trackers.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           required: false
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using a readable shared music scope as the source.
       responses:
         '200':
@@ -3161,12 +3483,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3178,7 +3504,8 @@ paths:
       summary: Mark all albums as uncompleted
       description: >-
         Clears completed status for authenticated-user tracking albums corresponding to albums in the selected owner's
-        music list. Tracking items are kept. When `ownerShareCode` is provided, the exact `music`/`album` scope requires
+        music list, including by release alias. Matches ambiguous across the caller's lists are skipped. Tracking items and progress are kept.
+        When `ownerShareCode` is provided, the exact `music`/`album` scope requires
         read permission and the shared owner's items are not modified.
       tags: [Collection]
       parameters:
@@ -3186,7 +3513,7 @@ paths:
           in: query
           required: false
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for using a readable shared music scope as the source.
       responses:
         '200':
@@ -3195,12 +3522,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3210,13 +3541,20 @@ paths:
     post:
       operationId: refreshImages
       summary: Refresh collection item images
-      description: Checks collection item images through the image proxy, caches available images, and fetches updated poster URLs from the configured external metadata provider for broken images. For the authenticated user's own data this covers all list types and content types. When `ownerShareCode` identifies another owner, the refresh targets that owner's `library` list and processes only movie and series content scopes for which the caller has update permission. The request succeeds when at least one target content scope is writable.
+      description: >-
+        Checks images through the image proxy, caches available images and fetches replacement poster URLs for broken
+        images from the configured metadata provider. This covers all of the caller's lists and content types.
+        For another `ownerShareCode`, only writable movies and series in that owner's `library` are eligible.
+        The request succeeds when at least one target content scope is writable. The original rows and versions
+        are selected once. Later additions are excluded and each original counts once in `checked`. Before saving each poster, the
+        server rechecks the original row, item hash, field limits and update permission. A failed check leaves the item untouched
+        and counts as an error, not a fix.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for refreshing writable content scopes in an incoming shared library.
       responses:
         '200':
@@ -3225,12 +3563,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RefreshImagesEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3240,13 +3582,20 @@ paths:
     post:
       operationId: refreshExternalRatings
       summary: Refresh collection item external ratings
-      description: Fetches collection items from the configured external metadata provider and refreshes IMDb, Rotten Tomatoes, and Metacritic ratings. Book items are excluded because book metadata providers do not supply those ratings. For the authenticated user's own data this covers all non-book list types. When `ownerShareCode` identifies another owner, the refresh targets that owner's `library` list and processes only movie and series content scopes for which the caller has update permission. The request succeeds when at least one target content scope is writable.
+      description: >-
+        Refreshes IMDb, Rotten Tomatoes and Metacritic ratings from the configured metadata provider across the
+        caller's lists. Books are excluded because book metadata providers do not supply those ratings.
+        For another `ownerShareCode`, only writable movies and series in that owner's `library` are eligible.
+        The request succeeds when at least one target content scope is writable. The original rows and versions
+        are selected once. Later additions are excluded and each original counts once in `checked`. Before saving new ratings, the
+        server rechecks the original row, item hash, field limits and update permission. A failed check leaves the item untouched
+        and counts as an error, not a fix.
       tags: [Collection]
       parameters:
         - name: ownerShareCode
           in: query
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
           description: Optional owner share code for refreshing writable content scopes in an incoming shared library.
       responses:
         '200':
@@ -3255,12 +3604,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RefreshExternalRatingsEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3270,7 +3623,7 @@ paths:
     get:
       operationId: getTagSuggestions
       summary: Get custom tag suggestions
-      description: Returns matching custom tags from caller-owned items and exact readable shared scopes.
+      description: Matches custom tag prefixes using Unicode lowercasing in caller-owned and exactly readable shared items.
       tags: [Collection]
       parameters:
         - name: query
@@ -3302,7 +3655,7 @@ paths:
     get:
       operationId: getGenreSuggestions
       summary: Get genre suggestions
-      description: Returns matching genres from caller-owned items and exact readable shared scopes.
+      description: Matches genre prefixes using Unicode lowercasing in caller-owned and exactly readable shared items.
       tags: [Collection]
       parameters:
         - name: query
@@ -3395,11 +3748,16 @@ paths:
         Returns statistics for the authenticated viewer's default readable library scope, folding readable books-list
         books and music-list albums into library movies and series. Omit `type` for an all-media summary, or provide
         `movie`, `series`, `book`, or `album` for that media scope. Tracking statuses use the current viewer's tracking
-        items matched by canonical or exact external identity. Media-type chart counts are available only in all-media
-        scope; status chart counts are available only in a specific media scope. Genre and tag counts combine
-        case variants and count each matching list entry once, consistent with collection search filters.
+        items matched by canonical identity, exact external identity, or an alias from either account.
+        Ambiguous or cross-type matches do not count as tracked. Media-type chart counts are available only in all-media
+        scope; status chart counts are available only in a specific media scope. By default, genre and tag counts combine
+        Unicode case variants and count each matching list entry once, consistent with collection search filters.
       tags: [Collection]
       parameters:
+        - name: exactTags
+          in: query
+          description: Count each stored tag spelling separately for case-sensitive configuration and renaming.
+          schema: { type: boolean, default: false }
         - name: type
           in: query
           description: Media scope. Omit for all movies, series, books, and albums.
@@ -3428,7 +3786,9 @@ paths:
     delete:
       operationId: deleteAllCompletedMovies
       summary: Remove all completed movie tracking items
-      description: Deletes every completed movie on the tracking list for the authenticated user.
+      description: >-
+        Deletes only the caller's tracking movies with a saved completion date. Unfinished movies are kept.
+        Recipients lose their default owner if deletion removes their last selected movie and its Add grant.
       tags: [Collection]
       responses:
         '200':
@@ -3441,6 +3801,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3463,6 +3825,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3485,6 +3849,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3493,8 +3859,10 @@ paths:
   /collection-items/tracking:
     delete:
       operationId: deleteAllTrackingItems
-      summary: Remove all tracking list data
-      description: Deletes every tracking item owned by the authenticated user. Related season metadata and watched episode progress are removed with the tracking items. This affects only the user's own tracking data and cannot remove or change shared library owner items.
+      summary: Delete all tracking items across all media types
+      description: >-
+        Deletes every tracking item owned by the authenticated user, including season metadata and episode progress.
+        No query parameters are accepted. Never use this for series-only cleanup; use `deleteAllTrackedSeries`.
       tags: [Collection]
       responses:
         '200':
@@ -3503,10 +3871,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /collection-items/tracking/series/all:
+    delete:
+      operationId: deleteAllTrackedSeries
+      summary: Delete only tracked series and their episodes
+      description: >-
+        Deletes the caller's tracked series, season metadata and episode progress. Movies, books, albums and
+        other owners' trackers are retained. If unavailable, upgrade the server. Never retry with `deleteAllTrackingItems`.
+      tags: [Collection]
+      responses:
+        '200':
+          description: Number of tracked series deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3516,7 +3916,17 @@ paths:
     put:
       operationId: changeItemByExternalId
       summary: Update a collection item by external identity
-      description: Updates an item using an external identity source and ID. Shared updates require update permission for the item's exact list/content scope and cannot change its content type.
+      description: >-
+        Updates an item using an external identity source and ID. Shared updates require update permission for the
+        item's exact list/content scope and cannot change its content type. For a shared ownership list, `watched`
+        reflects your own tracking status. Each omitted progress field keeps its saved value; explicit null clears it.
+        The resulting current value cannot exceed the total. Resubmitting unchanged progress preserves manual book
+        and album completion dates or unfinished status. Changing a tracked series to another type returns `409`
+        while saved seasons or completed episodes exist.
+        Empty, unsafe or malformed provider aliases return `400` without changing the saved item.
+        Primary IDs or aliases that match different saved identities across the owner's lists return `409`.
+        Use the current hash. Alias changes across lists and partial episode changes invalidate earlier hashes.
+        If the last copy loses its canonical identity, the server selects one from the remaining identities.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -3532,12 +3942,13 @@ paths:
           description: External identity ID.
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Owner share code of the list containing the item. Defaults to the authenticated user.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
         - name: listType
           in: query
           required: false
@@ -3549,9 +3960,10 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &itemUpdate
             schema:
               $ref: '#/components/schemas/ChangeRequest'
+          application/vnd.collection-tracker.write-v4+json: *itemUpdate
       responses:
         '200':
           description: Item updated. Returns the stored collection item.
@@ -3581,7 +3993,12 @@ paths:
     delete:
       operationId: deleteItemByExternalId
       summary: Delete a collection item by external identity
-      description: Deletes an item from the requested list using an external identity source and ID when the supplied hash matches. Shared deletes require delete permission for the item's exact list/content scope.
+      description: >-
+        Deletes an item from the requested list using an external identity source and ID when the supplied hash matches.
+        Shared deletes require delete permission for the item's exact list/content scope. Removing the last selected
+        item revokes the corresponding grant and default owner. Use `deleteTrackingItemFromSource` instead when
+        removing a tracker through a library, books or music item. This direct operation does not check a source.
+        Unknown or repeated parameters and invalid list types return `400` rather than defaulting to the caller's library.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -3595,17 +4012,18 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: hash
           in: query
           required: true
-          description: Current SHA-512 hash of the item. Must match the stored hash.
+          description: Current item hash from the API. A changed or replaced tracker returns `409`.
           schema:
             type: string
         - name: ownerShareCode
           in: query
           required: false
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
         - name: listType
           in: query
           required: false
@@ -3626,6 +4044,79 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /collection-items/{externalIdentitySource}/{externalIdentityId}/tracking/from-source:
+    delete:
+      operationId: deleteTrackingItemFromSource
+      summary: Remove the caller's tracker through a readable ownership item
+      description: >-
+        Pass the tracker's exact primary identity and hash, and the library, books or music item's primary identity.
+        Include `sourceOwnerShareCode` for a shared source. The server verifies current read permission and a unique
+        match across the caller's lists. Changed progress, replacement rows and identity conflicts return `409`.
+        Never retry with an unguarded delete.
+      tags: [Collection]
+      parameters:
+        - name: externalIdentitySource
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [omdb, openlibrary, musicbrainz, imdb, isbn]
+        - name: externalIdentityId
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 512
+        - &trackerHash
+          name: hash
+          in: query
+          required: true
+          description: Current tracker hash from the API, including row identity, alias changes, seasons and progress.
+          schema:
+            type: string
+            minLength: 1
+        - name: sourceExternalProvider
+          in: query
+          required: true
+          description: Primary provider of the source library, books or music item.
+          schema:
+            type: string
+            enum: [omdb, openlibrary, musicbrainz]
+        - name: sourceExternalItemId
+          in: query
+          required: true
+          description: Primary ID of the source item.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+        - name: sourceOwnerShareCode
+          in: query
+          description: Owner of the source item, not the tracker. Defaults to the caller.
+          schema:
+            $ref: '#/components/schemas/OwnerShareCode'
+      responses:
+        '204':
+          description: Item deleted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3649,6 +4140,7 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: listType
           in: query
           schema:
@@ -3694,6 +4186,7 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: listType
           in: query
           schema:
@@ -3703,7 +4196,7 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &selectionWrite
             schema:
               type: object
               additionalProperties: false
@@ -3713,6 +4206,7 @@ paths:
                   type: array
                   items:
                     $ref: '#/components/schemas/CollectionItemShareSelection'
+          application/vnd.collection-tracker.write-v4+json: *selectionWrite
       responses:
         '204':
           description: Item selections replaced.
@@ -3724,6 +4218,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3735,11 +4231,20 @@ paths:
       summary: Add an item to tracking by external identity
       description: >-
         Copies a movie, series, book, or album into the authenticated user's tracking list using canonical provider identity.
-        Movies are always completed. Series are added in progress (season metadata fetched when available).
+        Movies are always completed. By default, new series start in progress with season metadata fetched when
+        available and adding an existing series preserves its seasons, completed episodes and completion date.
         Books and albums are in progress unless `markCompleted=true`. When `ownerShareCode` is supplied, the source can be a
         shared `library`, `up-next`, `books`, or `music` list and requires read permission for the source item's exact
         list/content scope. The source owner's item is not modified, except an authenticated user's own `up-next`
-        source is moved to tracking.
+        source is moved to tracking. Recipient aliases resolve existing trackers without resetting their progress.
+        If the tracked media type differs or a primary ID or alias matches multiple saved identities across the
+        recipient's lists, the request returns `409` without modifying either list. Creating a new tracker from a
+        legacy item with invalid identities or fields outside the restore limits also returns `409` and preserves the source.
+        Initial metadata only applies to the original tracker. For a library series, set `completeSeries=true` to
+        complete that personal tracker in this request, not in a second call. Custom seasons saved while fetching
+        take precedence. Completion fails on replacement or removal (`404`), changed progress or a clear (`409`),
+        or missing seasons (`400`). The copy may already exist; review it before retrying.
+        Invalid ISBNs, Open Library IDs and unsafe path segments return `400`.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -3753,6 +4258,7 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: sourceListType
           in: query
           required: false
@@ -3766,13 +4272,20 @@ paths:
           schema:
             type: boolean
             default: false
-          description: When true, mark the tracking item completed (required for completed books and albums; movies always complete).
+          description: Completes books and albums. Movies always complete. For series use completeSeries.
+        - name: completeSeries
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+          description: Complete all episodes of the caller's tracker in this copy request. Only valid for a library series.
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for the source list.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       responses:
         '200':
           description: Tracking item created or already present.
@@ -3788,6 +4301,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3799,10 +4316,14 @@ paths:
       summary: Clear completion on a tracking twin by external identity
       description: >-
         Marks the authenticated user's movie, book, or album tracking twin unfinished by clearing completed_at.
-        Movie twins are then removed from tracking. Book and album twins stay on tracking as unfinished so
-        progress is preserved. Series tracking rows are not handled by this endpoint.
+        Only completed movies are removed from tracking. Already unfinished movies are unchanged.
+        Book and album twins stay on tracking so progress is preserved. This direct operation does not check a
+        source. Use `deleteCompletedTrackingItemFromSource` instead when acting from a library, books or music item.
+        Series return `400` without changes. Use `updateTrackingCompletedEpisodesByExternalId` for series progress.
+        Supply the tracker hash. A stale hash returns `409` without clearing completion.
       tags: [Collection]
       parameters:
+        - *trackerHash
         - name: externalIdentitySource
           in: path
           required: true
@@ -3814,9 +4335,10 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
       responses:
         '204':
-          description: Completion cleared (movie twin pruned; book and album twins kept unfinished).
+          description: Completion cleared or already absent. Only previously completed movie twins are removed.
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -3825,6 +4347,74 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /collection-items/{externalIdentitySource}/{externalIdentityId}/tracking/completed/from-source:
+    delete:
+      operationId: deleteCompletedTrackingItemFromSource
+      summary: Undo completion through a readable ownership item
+      description: >-
+        Pass the caller's exact tracker identity, current tracker hash and source's primary identity. Include `sourceOwnerShareCode`
+        for a shared source. The server verifies current read permission and a unique match across the caller's lists
+        before removing a completed movie or clearing book or album completion without losing progress. Conflicts
+        return `409`. Series return `400` without changes. Never retry with an unguarded delete.
+      tags: [Collection]
+      parameters:
+        - *trackerHash
+        - name: externalIdentitySource
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [omdb, openlibrary, musicbrainz, imdb, isbn]
+        - name: externalIdentityId
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 512
+        - name: sourceExternalProvider
+          in: query
+          required: true
+          description: Primary provider of the source library, books or music item.
+          schema:
+            type: string
+            enum: [omdb, openlibrary, musicbrainz]
+        - name: sourceExternalItemId
+          in: query
+          required: true
+          description: Primary ID of the source item.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+        - name: sourceOwnerShareCode
+          in: query
+          description: Owner of the source item, not the tracker. Defaults to the caller.
+          schema:
+            $ref: '#/components/schemas/OwnerShareCode'
+      responses:
+        '204':
+          description: Completion cleared or already absent. Only previously completed movie twins are removed.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3848,12 +4438,13 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for a readable shared `tracking`/`series` scope.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       responses:
         '200':
           description: Stored season metadata.
@@ -3876,7 +4467,13 @@ paths:
     put:
       operationId: updateTrackingSeasonsByExternalId
       summary: Replace tracking season metadata by external identity
-      description: Updates the authenticated user's tracking series by default, or a shared owner's tracking series when `ownerShareCode` is supplied and exact update permission exists.
+      description: >-
+        Replaces seasons, removes completed episodes outside the new seasons and recalculates completion.
+        Season numbers and episode counts must be JSON integers. Clearing seasons cancels pending initialization.
+        If legacy progress already exceeds saved counts, the new seasons must cover all watched episodes or the request returns `409`.
+        Invalid titles or titles longer than 1,024 Unicode code points return `400` without changing progress.
+        Pass the `item.hash` from the season read. On `409`, reload and review changes before saving again.
+        Targets the caller's series by default, or a shared owner's series with `ownerShareCode` and exact update permission.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -3890,18 +4487,20 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for a writable shared `tracking`/`series` scope.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &seasonsWrite
             schema:
               $ref: '#/components/schemas/TrackingSeasonsRequest'
+          application/vnd.collection-tracker.write-v4+json: *seasonsWrite
       responses:
         '200':
           description: Stored season metadata.
@@ -3917,6 +4516,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
@@ -3927,10 +4528,15 @@ paths:
           $ref: '#/components/responses/InternalServerError'
     delete:
       operationId: deleteTrackingSeasonsByExternalId
-      summary: Delete tracking season metadata by external identity
-      description: Removes metadata from the authenticated user's tracking series by default, or a shared owner's tracking series when `ownerShareCode` is supplied and exact update permission exists.
+      summary: Delete season metadata and episode progress by external identity
+      description: >-
+        Deletes all seasons and completed episodes and clears the series completion date. The tracking item remains.
+        This advances its revision and cancels pending initialization even when the season list was empty.
+        Pass the `item.hash` from the season read. On `409`, review the current seasons and progress before confirming again.
+        Targets the caller's series by default, or a shared owner's series with `ownerShareCode` and exact update permission.
       tags: [Collection]
       parameters:
+        - *trackerHash
         - name: externalIdentitySource
           in: path
           required: true
@@ -3942,12 +4548,13 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for a shared `tracking`/`series` scope with update permission.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       responses:
         '200':
           description: Empty season metadata.
@@ -3963,6 +4570,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3972,7 +4583,15 @@ paths:
     post:
       operationId: refreshTrackingSeasonsByExternalId
       summary: Refresh tracking season metadata by external identity
-      description: Refreshes metadata for the authenticated user's tracking series by default, or a shared owner's tracking series when `ownerShareCode` is supplied and exact update permission exists.
+      description: >-
+        Refreshes seasons and recalculates completion without removing saved seasons or episodes. Missing, failed,
+        empty or partial metadata, including a shorter season, returns `502` without changing the tracker.
+        The response includes the retained `completedEpisodes` at the new `item.hash`. Replace any cached progress.
+        Use `updateTrackingSeasonsByExternalId` for intentional reductions.
+        Targets the caller's series by default, or a shared owner's series with `ownerShareCode` and exact update permission.
+        After the metadata request, revoked update access returns `403`. Removal, replacement or a changed primary
+        provider or external ID returns `404`, even if the old ID remains an alias. Concurrent changes to seasons,
+        progress or completion return `409` without applying the refresh.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -3986,19 +4605,20 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for a shared `tracking`/`series` scope with update permission.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       responses:
         '200':
-          description: Stored season metadata.
+          description: Refreshed seasons, retained progress and current tracker.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TrackingSeasonsEnvelope'
+                $ref: '#/components/schemas/RefreshTrackingSeasonsEnvelope'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -4007,16 +4627,31 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
 
   /collection-items/{externalIdentitySource}/{externalIdentityId}/tracking/actions/mark-completed:
     put:
       operationId: markAllTrackingCompletedByExternalId
       summary: Mark all episodes as completed by external identity
-      description: Updates the authenticated user's tracking series by default, or a shared owner's tracking series when `ownerShareCode` is supplied and exact update permission exists, including selected-item restrictions.
+      description: >-
+        Updates the authenticated user's tracking series by default, or a shared owner's tracking series when
+        `ownerShareCode` is supplied and exact update permission exists, including selected-item restrictions.
+        If seasons were missing, completion uses any seasons saved during the initial metadata fetch, even if the
+        provider failed or returned none. If no seasons are available, completion returns `400`.
+        Any intervening progress edit or explicit clear, even back to empty, or watched episodes outside the available
+        seasons return `409` without replacing progress.
+        After the metadata request, revoked update access returns `403`. Removal, replacement
+        or a changed primary provider or external ID returns `404`, even if the old ID remains an alias.
+        Repeating completion preserves the hash and completion date when all episodes are already complete.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -4030,12 +4665,13 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for a writable shared `tracking`/`series` scope.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       responses:
         '200':
           description: Updated completed episodes.
@@ -4051,6 +4687,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -4074,12 +4714,13 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for a readable shared `tracking`/`series` scope.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       responses:
         '200':
           description: Completed episodes and last completed episode.
@@ -4102,7 +4743,11 @@ paths:
     put:
       operationId: updateTrackingCompletedEpisodesByExternalId
       summary: Replace completed episodes by external identity
-      description: Updates the authenticated user's tracking series by default, or a shared owner's tracking series when `ownerShareCode` is supplied and exact update permission exists.
+      description: >-
+        Replaces the entire episode list for the caller's series, or a shared series with `ownerShareCode` and exact
+        update permission. Pass the `item.hash` from the episode read. On `409`, reload and review the new list before saving again.
+        Season and episode numbers must be JSON integers; strings, booleans and arrays are rejected without changing progress.
+        If saved progress exceeds the stored season counts, even an empty replacement returns `409`. Repair the seasons first.
       tags: [Collection]
       parameters:
         - name: externalIdentitySource
@@ -4116,18 +4761,20 @@ paths:
           required: true
           schema:
             type: string
+            maxLength: 512
         - name: ownerShareCode
           in: query
           required: false
           description: Optional owner share code for a writable shared `tracking`/`series` scope.
           schema:
-            type: string
+            $ref: '#/components/schemas/OwnerShareCode'
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &episodesWrite
             schema:
               $ref: '#/components/schemas/TrackingCompletedEpisodesRequest'
+          application/vnd.collection-tracker.write-v4+json: *episodesWrite
       responses:
         '200':
           description: Updated completed episodes.
@@ -4143,6 +4790,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
@@ -4550,7 +5199,20 @@ paths:
     get:
       operationId: getUserExport
       summary: Export all user-owned data
-      description: Returns a JSON export of all user-owned data including settings, collection items (library, up-next, wishlist, tracking, and books), tag management, and tracking season metadata.
+      description: >-
+        Returns a JSON export of all user-owned data including settings, collection items (library, up-next, wishlist,
+        tracking, books, and music), tag management, and tracking season metadata. Each canonical ID comes from
+        the item's current primary ID or aliases. Copies of one primary share a canonical ID. In legacy conflicts,
+        a saved primary takes precedence over another item's alias. Export omits an alias if it would recreate
+        an IMDb ID or ISBN assigned to a different item. Linked copies retain their canonical mapping unless
+        that would merge two items on one list. For legacy progress outside saved seasons, export extends only
+        the backup's season counts to include all watched episodes. Export does not modify the live account.
+        Items are ordered newest first across lists. Season or episode rows attached to anything other than
+        a tracked series return `409` because restoring the backup would lose them.
+        An invalid legacy item or alias that cannot be restored returns `409`. Repair the verified identity
+        before requesting another export; do not strip aliases or normalize paths by guessing.
+        Export returns `413` rather than truncating the backup if a restore limit is exceeded. This includes
+        field and array limits, 200,000 combined `externalIds` entries and 50 MiB of UTF-8 JSON including the `data` envelope.
       tags: [User]
       responses:
         '200':
@@ -4563,6 +5225,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -4572,14 +5238,27 @@ paths:
     post:
       operationId: importUserExport
       summary: Import all user-owned data
-      description: Replaces the authenticated user's exported application data with a collection tracker export. Login credentials, access tokens, and shares are preserved.
+      description: >-
+        Replaces the caller's exported application data. Login credentials, access tokens, sharing relationships and
+        whole-scope grants are preserved. Individual shares are restored only for items with the same list, content
+        type, provider and external item ID. Recipients lose default owners for scopes where they lose Add permission.
+        `collectionItems` is restored in newest-first order. Original creation timestamps are not stored in backups.
+        Text limits count Unicode code points. IDs also have a 512 UTF-16 code unit routing limit before and after normalization.
+        Imported progress is validated and included in the item hash. Only series completion is recalculated from
+        episode progress. The server preserves an explicit canonical ID and its aliases together. Empty, unsafe or
+        malformed aliases, unsafe normalized IDs, unrecognized canonical IDs and conflicting aliases return `400`
+        before replacement. The combined `externalIds` arrays may contain up to 200,000 entries across all items.
+        Import returns `413` without replacing data if the body exceeds 50 MiB or the normalized export exceeds
+        the identity limit or 50 MiB including the `data` envelope. This includes generated fields, implied identities
+        and shared aliases repeated across list copies.
       tags: [User]
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &fullImport
             schema:
               $ref: '#/components/schemas/ImportRequest'
+          application/vnd.collection-tracker.write-v4+json: *fullImport
       responses:
         '200':
           description: Import summary.
@@ -4594,7 +5273,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '413':
-          description: Import exceeds one or more documented collection, property, or nested-array limits.
+          description: The request or normalized export exceeds a byte, collection, property or nested-array limit.
           content:
             application/problem+json:
               schema:
@@ -4615,9 +5294,10 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &itemImport
             schema:
               $ref: '#/components/schemas/CollectionItemsImportRequest'
+          application/vnd.collection-tracker.write-v4+json: *itemImport
       responses:
         '200':
           description: Import summary.
@@ -4662,18 +5342,20 @@ paths:
           $ref: '#/components/responses/InternalServerError'
     post:
       operationId: updateTagManagement
-      summary: Upsert tag management
+      summary: Replace all tag configurations
       description: >-
-        Accepts an array of structurally valid tag records and upserts each record by tag. Existing records omitted
-        from the request are retained. Runtime accepts any string tag and nullable string color; it does not apply
-        collection-item reserved-tag validation on this endpoint.
+        Atomically replaces the caller's tag configurations. Omitted configurations are deleted; an empty array
+        clears all configurations. Duplicate tag names return 400 without changing stored configurations.
+        Collection item tags are unaffected. Weights may be fractional and colors may be null.
+        As for full imports, the limit is 1,000 configurations, 256 Unicode code points per tag and 64 per color.
       tags: [Tag]
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &tagsWrite
             schema:
-              $ref: '#/components/schemas/TagManagementResponse'
+              $ref: '#/components/schemas/TagManagementWrite'
+          application/vnd.collection-tracker.write-v4+json: *tagsWrite
       responses:
         '200':
           description: Stored tag management.
@@ -4705,9 +5387,10 @@ paths:
       requestBody:
         required: true
         content:
-          application/json:
+          application/json: &tagRename
             schema:
               $ref: '#/components/schemas/RenameTagRequest'
+          application/vnd.collection-tracker.write-v4+json: *tagRename
       responses:
         '200':
           description: Updated tag management.

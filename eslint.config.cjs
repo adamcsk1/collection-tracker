@@ -14,6 +14,7 @@ const crossProjectRelativeImportPatterns = [
       '../**/dev-proxy/**',
       '../**/health/**',
       '../**/login/**',
+      '../**/mcp/**',
       '../**/metadata-provider/**',
       '../**/server/**',
       '../**/components/**',
@@ -182,7 +183,7 @@ module.exports = [
     },
   },
   {
-    files: ['libs/node/**/*.ts'],
+    files: ['libs/node/**/*.ts', 'apps/mcp/**/*.ts'],
     languageOptions: {
       parser: typescriptParser,
       parserOptions: {

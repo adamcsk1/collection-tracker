@@ -6,6 +6,7 @@ import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadat
 import { COLLECTION_LIST_ROUTE_BY_TYPE } from '../collection-list-route-const';
 
 export const COLLECTION_ITEM_QUERY_PARAM = 'item';
+export const COLLECTION_ITEM_OWNER_QUERY_PARAM = 'itemOwner';
 
 export const buildCollectionItemQueryValue = (
   item: Pick<CollectionItemModel, 'externalProvider' | 'externalItemId'>
@@ -23,26 +24,24 @@ export const parseCollectionItemQueryValue = (value: string | null | undefined):
 
 export const setCollectionItemQuery = (
   router: Router,
-  item: Pick<CollectionItemModel, 'externalProvider' | 'externalItemId' | 'listType'>,
+  item: Pick<CollectionItemModel, 'externalProvider' | 'externalItemId' | 'listType' | 'ownerShareCode'>,
   currentListType?: CollectionListTypeModel
 ): void => {
-  const itemValue = buildCollectionItemQueryValue(item);
+  const queryParams = {
+    [COLLECTION_ITEM_QUERY_PARAM]: buildCollectionItemQueryValue(item),
+    [COLLECTION_ITEM_OWNER_QUERY_PARAM]: item.ownerShareCode ?? null,
+  };
   if (currentListType && item.listType !== currentListType) {
-    void router.navigate(['/collection', COLLECTION_LIST_ROUTE_BY_TYPE[item.listType]], {
-      queryParams: { [COLLECTION_ITEM_QUERY_PARAM]: itemValue },
-    });
+    void router.navigate(['/collection', COLLECTION_LIST_ROUTE_BY_TYPE[item.listType]], { queryParams });
     return;
   }
 
-  void router.navigate([], {
-    queryParams: { [COLLECTION_ITEM_QUERY_PARAM]: itemValue },
-    queryParamsHandling: 'merge',
-  });
+  void router.navigate([], { queryParams, queryParamsHandling: 'merge' });
 };
 
 export const clearCollectionItemQuery = (router: Router, replaceUrl = false): void => {
   void router.navigate([], {
-    queryParams: { [COLLECTION_ITEM_QUERY_PARAM]: null },
+    queryParams: { [COLLECTION_ITEM_QUERY_PARAM]: null, [COLLECTION_ITEM_OWNER_QUERY_PARAM]: null },
     queryParamsHandling: 'merge',
     replaceUrl,
   });

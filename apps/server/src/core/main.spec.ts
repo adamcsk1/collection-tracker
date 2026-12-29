@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import fastifyCors, { type OriginFunction } from '@fastify/cors';
+import fastify from 'fastify';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   addHook: vi.fn(),
@@ -7,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   loadExternalMetadataProviders: vi.fn(),
   initializeFolders: vi.fn(),
   listen: vi.fn(async () => undefined),
-  register: vi.fn(async () => undefined),
+  register: vi.fn<(plugin: unknown, options?: { origin: OriginFunction }) => void>(),
   registerAllApis: vi.fn(),
   registerDocsApi: vi.fn(async () => undefined),
   backfillImageCacheVariants: vi.fn(async () => undefined),
@@ -58,6 +60,32 @@ describe('main', () => {
     process.env.METADATA_SERVICE_READY_DELAY_MS = '0';
   });
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('lets originless clients through without relaxing browser origin checks', async () => {
+    vi.stubEnv('CORS_ORIGIN', 'https://tracker.test');
+    await main();
+
+    const options = mocks.register.mock.calls.find(([plugin]) => plugin === fastifyCors)?.[1];
+    if (!options) throw new Error('Expected CORS registration');
+    const callback = vi.fn();
+    options.origin(undefined, callback);
+    options.origin('https://tracker.test', callback);
+    options.origin('https://other.test', callback);
+    options.origin('null', callback);
+    vi.stubEnv('CORS_ORIGIN', '*');
+    options.origin('https://other.test', callback);
+    expect(callback.mock.calls).toEqual([
+      [null, false],
+      [null, true],
+      [expect.any(Error), false],
+      [expect.any(Error), false],
+      [null, true],
+    ]);
+  });
+
   it('loads the data-folder environment before waiting for the metadata service', async () => {
     let environmentLoaded = false;
     mocks.dotenvConfig.mockImplementation(() => {
@@ -70,6 +98,7 @@ describe('main', () => {
 
     await main();
 
+    expect(fastify).toHaveBeenCalledWith(expect.objectContaining({ bodyLimit: 50 * 1024 * 1024 }));
     expect(mocks.listen).toHaveBeenCalledWith({ port: 3000, host: '127.0.0.1' });
   });
 

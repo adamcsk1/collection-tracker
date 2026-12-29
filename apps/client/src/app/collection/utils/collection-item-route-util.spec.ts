@@ -48,7 +48,7 @@ describe('setCollectionItemQuery', () => {
     setCollectionItemQuery(router, { externalProvider: 'omdb', externalItemId: 'tt1', listType: 'library' }, 'library');
 
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: 'omdb:tt1' },
+      queryParams: { item: 'omdb:tt1', itemOwner: null },
       queryParamsHandling: 'merge',
     });
   });
@@ -58,12 +58,12 @@ describe('setCollectionItemQuery', () => {
 
     setCollectionItemQuery(
       router,
-      { externalProvider: 'omdb', externalItemId: 'tt1', listType: 'tracking' },
+      { externalProvider: 'omdb', externalItemId: 'tt1', listType: 'tracking', ownerShareCode: 'own-code' },
       'library'
     );
 
     expect(router.navigate).toHaveBeenCalledWith(['/collection', 'tracking'], {
-      queryParams: { item: 'omdb:tt1' },
+      queryParams: { item: 'omdb:tt1', itemOwner: 'own-code' },
     });
   });
 });
@@ -75,7 +75,7 @@ describe('clearCollectionItemQuery', () => {
     clearCollectionItemQuery(router);
 
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: false,
     });
@@ -87,7 +87,7 @@ describe('clearCollectionItemQuery', () => {
     clearCollectionItemQuery(router, true);
 
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });

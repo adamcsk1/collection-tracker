@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getDatabase } from '../../database';
-import { buildItemWhere, buildReadableItemScope } from './collection-query';
+import { buildItemWhere, buildReadableItemScope, trackingTwinId } from './collection-query';
 
 const insertUser = (usernameHash: string): void => {
   getDatabase()
@@ -61,6 +61,51 @@ const selectReadableIds = (shared?: 'mine' | 'shared', type?: 'movie' | 'series'
 };
 
 describe('collection-query readable scope', () => {
+  it('uses the same Unicode casing for exact filters, any/all tags and free text', () => {
+    const db = getDatabase();
+    insertUser('viewer');
+    insertItem('viewer', 'one', 'library', 'movie');
+    db.exec(`
+      INSERT INTO collection_item_tags (item_id, tag) SELECT id, '#Álom' FROM collection_items;
+      INSERT INTO collection_item_tags (item_id, tag) SELECT id, '#Ősz' FROM collection_items;
+      INSERT INTO collection_item_genres (item_id, genre) SELECT id, 'Életrajz' FROM collection_items;
+      UPDATE collection_items SET contributors = 'Ödön', description = 'Ünnep';
+    `);
+    insertItem('viewer', 'two', 'library', 'movie');
+    for (const filters of [
+      { tags: ['#álom'], genres: ['ÉLETRAJZ'] },
+      { tags: ['#missing', '#ősz'] },
+      { tags: ['#álom', '#ősz'], tagMode: 'all' as const },
+      ...['#álom', 'életrajz', 'ödön', 'ünnep'].map((search) => ({ search })),
+    ]) {
+      const scope = buildItemWhere('viewer', filters);
+      expect(
+        db
+          .prepare(`SELECT external_item_id FROM collection_items WHERE ${scope.where.join(' AND ')}`)
+          .pluck()
+          .all(...scope.params)
+      ).toEqual(['one']);
+    }
+  });
+
+  it('matches literal text beyond the SQLite LIKE pattern limit', () => {
+    const database = getDatabase();
+    insertUser('viewer');
+    insertItem('viewer', 'one', 'library', 'movie');
+    insertItem('viewer', 'two', 'library', 'movie');
+    const text = '日'.repeat(17000);
+    const update = database.prepare('UPDATE collection_items SET description = ? WHERE external_item_id = ?');
+    update.run(`Before ${text}%_\\É after`, 'one');
+    update.run(`Before ${text}x_\\É after`, 'two');
+    const query = buildItemWhere('viewer', { search: `${text}%_\\é` });
+    expect(
+      database
+        .prepare(`SELECT external_item_id FROM collection_items WHERE ${query.where.join(' AND ')}`)
+        .pluck()
+        .all(...query.params)
+    ).toEqual(['one']);
+  });
+
   it('uses personal activity rather than a caller supplied shared or list scope', () => {
     insertUser('viewer');
     insertUser('owner');
@@ -128,6 +173,55 @@ describe('collection-query readable scope', () => {
     expect(selectReadableIds(undefined, 'album')).toEqual(['own-album', 'shared-album']);
   });
 
+  it('allows a single canonical item on several lists but rejects a second saved identity for writes', () => {
+    insertUser('viewer');
+    insertUser('owner');
+    insertItem('owner', 'first', 'library', 'movie');
+    insertItem('viewer', 'second', 'library', 'movie');
+    insertItem('viewer', 'second', 'tracking', 'movie');
+    const db = getDatabase();
+    db.prepare("UPDATE collection_items SET canonical_item_id = 'imdb:' || external_item_id").run();
+    db.prepare(
+      `INSERT INTO external_item_identities (username_hash, canonical_item_id, external_provider, external_item_id)
+       VALUES ('owner', 'imdb:first', 'imdb', 'second')`
+    ).run();
+    const target = db.prepare(
+      `SELECT ${trackingTwinId('source')} AS displayed, ${trackingTwinId('source', 'mutation')} AS writable
+       FROM collection_items source WHERE source.username_hash = 'owner'`
+    );
+    const trackerId = db.prepare("SELECT id FROM collection_items WHERE list_type = 'tracking'").pluck().get();
+    expect(target.get('viewer', 'viewer')).toEqual({ displayed: trackerId, writable: trackerId });
+    insertItem('viewer', 'first', 'library', 'movie');
+    db.prepare("UPDATE collection_items SET canonical_item_id = 'imdb:first' WHERE external_item_id = 'first'").run();
+    expect(target.get('viewer', 'viewer')).toEqual({ displayed: trackerId, writable: null });
+  });
+
+  it('blocks writes when a legacy IMDb alias points away from a saved canonical ID', () => {
+    insertUser('viewer');
+    insertUser('owner');
+    insertItem('owner', 'tt1000012', 'library', 'movie');
+    insertItem('viewer', 'tt1000010', 'library', 'movie');
+    insertItem('viewer', 'tt1000011', 'tracking', 'movie');
+    const db = getDatabase();
+    db.prepare(
+      "UPDATE collection_items SET external_provider = 'omdb', canonical_item_id = 'imdb:' || external_item_id"
+    ).run();
+    db.prepare(
+      `INSERT INTO external_item_identities (username_hash, canonical_item_id, external_provider, external_item_id)
+       VALUES ('owner', 'imdb:tt1000012', 'imdb', 'tt1000010'),
+              ('viewer', 'imdb:tt1000010', 'omdb', 'tt1000010'),
+              ('viewer', 'imdb:tt1000011', 'imdb', 'tt1000010')`
+    ).run();
+    const target = db.prepare(
+      `SELECT ${trackingTwinId('source')} AS displayed, ${trackingTwinId('source', 'mutation')} AS writable
+       FROM collection_items source WHERE source.username_hash = 'owner'`
+    );
+    const trackerId = db.prepare("SELECT id FROM collection_items WHERE list_type = 'tracking'").pluck().get();
+    expect(target.get('viewer', 'viewer')).toEqual({ displayed: trackerId, writable: null });
+    db.prepare("DELETE FROM collection_items WHERE username_hash = 'viewer' AND list_type = 'library'").run();
+    expect(target.get('viewer', 'viewer')).toEqual({ displayed: trackerId, writable: trackerId });
+  });
+
   it('matches folded library albums against completed tracking twins for watched', () => {
     insertUser('viewer');
     insertItem('viewer', 'listened-album', 'music', 'album');
@@ -165,6 +259,23 @@ describe('collection-query readable scope', () => {
           .all(...unwatchedScope.params) as Array<{ external_item_id: string }>
       ).map(({ external_item_id }) => external_item_id)
     ).toEqual(['unlistened-album']);
+  });
+
+  it.each([undefined, 'series'] as const)('only counts series trackers for the watched filter with type %s', (type) => {
+    insertUser('viewer');
+    insertUser('owner');
+    insertGrant('owner', 'library', 'series', 1);
+    insertItem('owner', 'wrong-type', 'library', 'series');
+    insertItem('viewer', 'wrong-type', 'tracking', 'movie');
+    insertItem('owner', 'series', 'library', 'series');
+    insertItem('viewer', 'series', 'tracking', 'series');
+    const scope = buildItemWhere('viewer', { type, watched: true });
+
+    expect(
+      getDatabase()
+        .prepare(`SELECT external_item_id FROM collection_items WHERE ${scope.where.join(' AND ')}`)
+        .all(...scope.params)
+    ).toEqual([{ external_item_id: 'series' }]);
   });
 
   it.each([undefined, 'shared' as const])('searches collection items by username for shared filter %s', (shared) => {

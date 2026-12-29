@@ -53,6 +53,93 @@ const preparePre034ShareState = async (
 describe('runMigrations', () => {
   const tempDirs: string[] = [];
 
+  it('registers Unicode lowercasing even when there are no pending migrations', async () => {
+    const database = new Database(':memory:');
+    const migrationsDir = mkdtempSync(join(tmpdir(), 'collection-tracker-migrations-'));
+    tempDirs.push(migrationsDir);
+    try {
+      await runMigrations(database, migrationsDir);
+      expect(database.prepare("SELECT unicode_lower('ÁÉİ')").pluck().get()).toBe('ÁÉİ'.toLowerCase());
+      expect(database.prepare('SELECT unicode_lower(NULL)').pluck().get()).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
+
+  it('preserves existing trackers and advances only their revision for progress writes', async () => {
+    const migration = '046_tracking_revision.sql';
+    const { db, migrationsDir } = await preparePreMigrationState(migration, tempDirs);
+    try {
+      db.exec(`
+        INSERT INTO users (username_hash, user_token_hash) VALUES ('owner', 'token');
+        INSERT INTO collection_items
+          (id, username_hash, external_provider, external_item_id, canonical_item_id, list_type, content_type, title, title_lower, year, description, image, content_hash)
+        VALUES (1, 'owner', 'omdb', 'one', 'omdb:one', 'tracking', 'series', 'One', 'one', '', '', '', 'original'),
+               (2, 'owner', 'omdb', 'two', 'omdb:two', 'tracking', 'series', 'Two', 'two', '', '', '', 'other');
+        INSERT INTO collection_item_tracker_state (item_id) VALUES (1);
+        INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (1, 1, 5);
+        INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (1, 1, 1);
+      `);
+      copyFileSync(join(MIGRATIONS_SRC_DIR, migration), join(migrationsDir, migration));
+      const progressMigration = '047_series_progress_revision.sql';
+      copyFileSync(join(MIGRATIONS_SRC_DIR, progressMigration), join(migrationsDir, progressMigration));
+      await runMigrations(db, migrationsDir);
+      await runMigrations(db, migrationsDir);
+      const revisions = db.prepare('SELECT tracking_revision FROM collection_items ORDER BY id').pluck();
+      const progress = db.prepare('SELECT progress_revision FROM collection_items ORDER BY id').pluck();
+      db.exec('UPDATE collection_item_tracker_state SET completed_at = NULL');
+      expect(revisions.all()).toEqual([0, 0]);
+      expect(progress.all()).toEqual([0, 0]);
+      expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([1]);
+      db.exec(`
+        UPDATE collection_item_tracker_state SET completed_at = CURRENT_TIMESTAMP;
+        UPDATE series_tracking_seasons SET episodes = 4;
+        UPDATE series_completed_episodes SET episode = 2;
+      `);
+      expect(revisions.all()).toEqual([3, 0]);
+      expect(progress.all()).toEqual([2, 0]);
+      db.exec(
+        'DELETE FROM series_completed_episodes; DELETE FROM series_tracking_seasons; DELETE FROM collection_item_tracker_state;'
+      );
+      expect(revisions.all()).toEqual([6, 0]);
+      expect(progress.all()).toEqual([4, 0]);
+      expect(db.prepare('SELECT content_hash FROM collection_items ORDER BY id').pluck().all()).toEqual([
+        'original',
+        'other',
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('removes stale owner defaults once and follows subsequent grant deletions by exact scope', async () => {
+    const migration = '045_prune_revoked_owner_defaults.sql';
+    const { db, migrationsDir } = await preparePreMigrationState(migration, tempDirs);
+    try {
+      db.exec(`
+        INSERT INTO users (username_hash, user_token_hash) VALUES ('owner', 'first'), ('viewer', 'second');
+        INSERT INTO user_shares (owner_username_hash, shared_with_username_hash) VALUES ('owner', 'viewer');
+        INSERT INTO user_share_grants
+          (owner_username_hash, shared_with_username_hash, list_type, content_type, can_read, can_create, can_update, can_delete, scope_mode)
+        VALUES ('owner', 'viewer', 'library', 'movie', 1, 1, 0, 0, 'all'),
+               ('owner', 'viewer', 'library', 'series', 1, 0, 0, 0, 'all');
+        INSERT INTO collection_owner_defaults (username_hash, list_type, content_type, owner_username_hash)
+        VALUES ('viewer', 'library', 'movie', 'owner'), ('viewer', 'library', 'series', 'owner'),
+               ('viewer', 'tracking', 'movie', 'owner');
+      `);
+      copyFileSync(join(MIGRATIONS_SRC_DIR, migration), join(migrationsDir, migration));
+      await runMigrations(db, migrationsDir);
+      await runMigrations(db, migrationsDir);
+      expect(db.prepare('SELECT list_type, content_type FROM collection_owner_defaults').all()).toEqual([
+        { list_type: 'library', content_type: 'movie' },
+      ]);
+      db.prepare("DELETE FROM user_share_grants WHERE content_type = 'movie'").run();
+      expect(db.prepare('SELECT * FROM collection_owner_defaults').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   it('adds optional planned years once without backfilling existing items', async () => {
     const migration = '044_add_planned_year.sql';
     const { db, migrationsDir } = await preparePreMigrationState(migration, tempDirs);

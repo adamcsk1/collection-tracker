@@ -24,7 +24,7 @@ export const createCommonPage = (page: Page) => {
       await getMenuDialog().waitFor();
     },
     closeMenu: async () => {
-      await page.getByTestId('dialog-overlay').click({ force: true });
+      await page.getByTestId('dialog-overlay').click({ position: { x: 10, y: 10 } });
       await getMenuDialog().waitFor({ state: 'detached' });
     },
     getNavCollectionLink: () => getNavLink('nav-collection'),

@@ -95,6 +95,28 @@ describe('statistics-api', () => {
     expect(response.send).toHaveBeenCalledWith({ error: 'Invalid media type' });
   });
 
+  it('returns exact spellings for tag management within the requested media scope', async () => {
+    insertUser('user');
+    insertItem({ id: 'movie', type: 'movie', tags: ['#Álom', '#álom'] });
+    insertItem({ id: 'book', type: 'book', tags: ['#Álom'] });
+    expect((await readStatistics({ exactTags: 'false' })).charts.tagCounts).toEqual([{ tag: '#Álom', count: 2 }]);
+    expect((await readStatistics({ exactTags: 'true', type: 'movie' })).charts.tagCounts).toEqual([
+      { tag: '#Álom', count: 1 },
+      { tag: '#álom', count: 1 },
+    ]);
+  });
+
+  it('rejects repeated exactTags parameters', async () => {
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', query: { exactTags: ['true', 'false'] } },
+      response
+    );
+    (await import('./statistics-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+  });
+
   it('returns all-scope summary and scoped chart counts for the folded library', async () => {
     insertUser('user');
     insertItem({

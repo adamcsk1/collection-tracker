@@ -4,6 +4,14 @@ import {
   TrackingCompletedEpisodeModel,
 } from '@shared/models/api-model';
 
+export const episodesInSeasons = (
+  episodes: TrackingCompletedEpisodeModel[],
+  seasons: TrackingSeasonMetadataModel[]
+): TrackingCompletedEpisodeModel[] =>
+  episodes.filter((episode) =>
+    seasons.some((season) => season.season === episode.season && episode.episode <= season.episodes)
+  );
+
 export const isTrackingCompleted = (
   listType: CollectionListTypeModel,
   seasons: TrackingSeasonMetadataModel[],

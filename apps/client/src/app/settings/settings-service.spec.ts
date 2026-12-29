@@ -15,9 +15,10 @@ import {
 } from '@shared/constants/storage-const';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
 import { NgxSimpleSignalStoreService, provideStore } from 'ngx-simple-signal-store';
-import { of, Subject, throwError } from 'rxjs';
+import { firstValueFrom, of, Subject, throwError } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 import { SettingsService } from './settings-service';
+import { SettingsWriteQueue } from './settings-write-queue';
 import { initialSharesState, sharesStateToken, type SharesState } from '../shares/shares-store';
 
 const buildFormData = (overrides: Partial<SettingsModel> = {}): SettingsModel => ({
@@ -99,6 +100,13 @@ describe('SettingsService', () => {
       language: 'en',
     });
     expect(translate.setLanguage).toHaveBeenCalledWith('en');
+    expect(TestBed.inject(toastStateToken).state.message()).toBe('Toast.SettingsSaved');
+  });
+
+  it('does not announce a failed settings save', () => {
+    sharedApi.updateUserSettings.mockReturnValueOnce(throwError(() => new Error('network')));
+    service.storeFormData(buildFormData());
+    expect(TestBed.inject(toastStateToken).state.message()).toBe(initialToastState.message);
   });
 
   it('writes all configuration values to storage', () => {
@@ -137,6 +145,75 @@ describe('SettingsService', () => {
       'local'
     );
     expect(webstorage.removeItem).toHaveBeenCalledWith(STORAGE_COLLECTION_FEATURE_PREFERENCES, 'session');
+  });
+
+  it('shares the settings read with navigation without waiting for AI or replaying old preferences', () => {
+    const settings = new Subject<{ backgroundAnimation: boolean }>();
+    const availability = new Subject<{ aiAvailable: boolean }>();
+    api.getUserSettings.mockReturnValue(settings);
+    api.getAiAvailable.mockReturnValue(availability);
+    const ready = vi.fn(() => mainState.state.backgroundAnimation());
+
+    service.preloadUserSettings().subscribe();
+    const navigation = service.ensureUserSettingsLoaded();
+    expect(service.ensureUserSettingsLoaded()).toBe(navigation);
+    navigation.subscribe(ready);
+    expect(ready).not.toHaveBeenCalled();
+
+    settings.next({ backgroundAnimation: false });
+    settings.complete();
+    expect(ready).toHaveReturnedWith(false);
+    expect(api.getShares).not.toHaveBeenCalled();
+
+    service.storeFormData(buildFormData({ backgroundAnimation: true }));
+    service.ensureUserSettingsLoaded().subscribe(ready);
+    expect(ready).toHaveLastReturnedWith(true);
+    expect(api.getUserSettings).toHaveBeenCalledOnce();
+    availability.complete();
+  });
+
+  it('retries a failed settings read on the next visit', async () => {
+    api.getUserSettings.mockReturnValueOnce(throwError(() => new Error('network')));
+    await expect(firstValueFrom(service.ensureUserSettingsLoaded())).rejects.toThrow('network');
+    await expect(firstValueFrom(service.ensureUserSettingsLoaded())).resolves.toBeUndefined();
+    expect(api.getUserSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the post-import settings even when a previous read finishes last', () => {
+    const initial = new Subject<{ backgroundAnimation: boolean }>();
+    api.getUserSettings.mockReturnValueOnce(initial).mockReturnValueOnce(of({ backgroundAnimation: false }));
+    service.preloadUserSettings().subscribe();
+    service.preloadUserSettings(true).subscribe();
+    initial.next({ backgroundAnimation: true });
+    initial.complete();
+
+    expect(mainState.state.backgroundAnimation()).toBe(false);
+    expect(api.getUserSettings).toHaveBeenCalledTimes(2);
+    expect(api.getAiAvailable).toHaveBeenCalledOnce();
+  });
+
+  it('resets omitted preferences after a full import and keeps defaults on the next edit', () => {
+    api.getUserSettings.mockReturnValueOnce(
+      of({
+        theme: 'dark',
+        animatedBackground: false,
+        backgroundAnimation: false,
+        collectionListDisplayPreferences: { showYear: false },
+      })
+    );
+    service.preloadUserSettings().subscribe();
+    expect(mainState.state.collectionListDisplayPreferences().showYear).toBe(false);
+    service.preloadUserSettings(true).subscribe();
+    const theme = TestBed.inject(themeStateToken).state.theme();
+    expect(theme).toBe(initialThemeState.theme);
+    expect(mainState.state.animatedBackground()).toBe(initialMainState.animatedBackground);
+    expect(mainState.state.backgroundAnimation()).toBe(initialMainState.backgroundAnimation);
+    const preferences = mainState.state.collectionListDisplayPreferences();
+    expect(preferences).toEqual(initialMainState.collectionListDisplayPreferences);
+    service.storeCollectionListDisplayPreferences({ ...preferences, showSharedIcon: false });
+    expect(sharedApi.updateUserSettings).toHaveBeenCalledWith({
+      collectionListDisplayPreferences: expect.objectContaining({ showYear: true, showSharedIcon: false }),
+    });
   });
 
   it('preloads migrated settings from the API and leaves defaults for missing values', () => {
@@ -312,6 +389,7 @@ describe('SettingsService', () => {
 
     expect(mainState.state.collectionListDisplayPreferences()).toEqual(preferences);
     expect(sharedApi.updateUserSettings).toHaveBeenCalledWith({ collectionListDisplayPreferences: preferences });
+    expect(TestBed.inject(toastStateToken).state.message()).toBe('Toast.SettingsSaved');
   });
 
   it('stores, caches, and posts collection feature preferences', () => {
@@ -356,6 +434,82 @@ describe('SettingsService', () => {
       expect.any(String),
       'session'
     );
+  });
+
+  it('dispatches display and basic settings in edit order while keeping the latest draft visible', () => {
+    const first = new Subject<void>();
+    const second = new Subject<void>();
+    const third = new Subject<void>();
+    sharedApi.updateUserSettings.mockReturnValueOnce(first).mockReturnValueOnce(second).mockReturnValueOnce(third);
+    const display = initialMainState.collectionListDisplayPreferences;
+    service.storeCollectionListDisplayPreferences({ ...display, showYear: true });
+    service.storeCollectionListDisplayPreferences({ ...display, showYear: false });
+    service.storeFormData(buildFormData({ backgroundAnimation: false }));
+    service.storeFormData(buildFormData({ backgroundAnimation: true }));
+    expect(mainState.state.collectionListDisplayPreferences().showYear).toBe(false);
+    expect(sharedApi.updateUserSettings).toHaveBeenCalledExactlyOnceWith({
+      collectionListDisplayPreferences: { ...display, showYear: true },
+    });
+    first.complete();
+    expect(sharedApi.updateUserSettings).toHaveBeenLastCalledWith({
+      collectionListDisplayPreferences: { ...display, showYear: false },
+    });
+    second.complete();
+    expect(sharedApi.updateUserSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ backgroundAnimation: false })
+    );
+    third.error(new Error('rejected'));
+    expect(sharedApi.updateUserSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ backgroundAnimation: true })
+    );
+    expect(sharedApi.updateUserSettings).toHaveBeenCalledTimes(4);
+  });
+
+  it('waits for queued preferences, owner defaults and ordinary saves before importing settings', () => {
+    const writes = TestBed.inject(SettingsWriteQueue);
+    const features = new Subject<void>();
+    const owners = new Subject<void>();
+    const form = new Subject<void>();
+    const finalFeatures = new Subject<void>();
+    const finalOwners = new Subject<void>();
+    for (const save of [features, finalFeatures, owners, finalOwners, form])
+      sharedApi.updateUserSettings.mockReturnValueOnce(save);
+    service.storeCollectionFeaturePreferences(initialMainState.collectionFeaturePreferences);
+    service.storeCollectionFeaturePreferences({ ...initialMainState.collectionFeaturePreferences, books: false });
+    service.storeDefaultCollectionOwners([]);
+    service.storeDefaultCollectionOwners([{ listType: 'library', contentType: 'series', ownerUserShareCode: 'owner' }]);
+    service.storeFormData(buildFormData());
+    const startImport = vi.fn();
+    const cancelled = vi.fn();
+    writes.waitForPendingSaves().subscribe(startImport);
+    writes.waitForPendingSaves().subscribe(cancelled).unsubscribe();
+    expect(sharedApi.updateUserSettings).toHaveBeenCalledTimes(1);
+    features.complete();
+    finalFeatures.complete();
+    expect(sharedApi.updateUserSettings).toHaveBeenCalledTimes(3);
+    owners.error(new Error('rejected'));
+    finalOwners.complete();
+    expect(sharedApi.updateUserSettings).toHaveBeenCalledTimes(5);
+    expect(startImport).not.toHaveBeenCalled();
+    form.complete();
+    expect(startImport).toHaveBeenCalledOnce();
+    expect(cancelled).not.toHaveBeenCalled();
+    writes.waitForPendingSaves().subscribe(startImport);
+    expect(startImport).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not release an import between two feature writes', () => {
+    const first = new Subject<void>();
+    const last = new Subject<void>();
+    sharedApi.updateUserSettings.mockReturnValueOnce(first).mockReturnValueOnce(last);
+    service.storeCollectionFeaturePreferences(initialMainState.collectionFeaturePreferences);
+    service.storeCollectionFeaturePreferences({ ...initialMainState.collectionFeaturePreferences, books: false });
+    const ready = vi.fn();
+    TestBed.inject(SettingsWriteQueue).waitForPendingSaves().subscribe(ready);
+    first.complete();
+    expect(ready).not.toHaveBeenCalled();
+    last.error(new Error('failed'));
+    expect(ready).toHaveBeenCalledOnce();
   });
 
   it('serializes default collection owner updates', () => {
@@ -448,6 +602,24 @@ describe('SettingsService', () => {
 
     expect(sharedApi.updateUserSettings).toHaveBeenCalledTimes(2);
     expect(mainState.state.defaultCollectionOwners()).toEqual([]);
+  });
+
+  it('removes revoked defaults from queued saves even when the owner shares again before dispatch', () => {
+    const pending = new Subject<void>();
+    const revoked = { listType: 'library' as const, contentType: 'movie' as const, ownerUserShareCode: 'old' };
+    const kept = { listType: 'music' as const, contentType: 'album' as const, ownerUserShareCode: 'kept' };
+    sharedApi.updateUserSettings.mockReturnValueOnce(pending);
+    service.storeDefaultCollectionOwners([revoked]);
+    service.storeDefaultCollectionOwners([revoked, kept]);
+    service.removeDefaultCollectionOwner('old');
+    expect(mainState.state.defaultCollectionOwners()).toEqual([kept]);
+    service.storeDefaultCollectionOwners([kept, revoked]);
+    pending.complete();
+    expect(sharedApi.updateUserSettings.mock.calls).toEqual([
+      [{ defaultCollectionOwners: [revoked] }],
+      [{ defaultCollectionOwners: [kept] }],
+      [{ defaultCollectionOwners: [kept, revoked] }],
+    ]);
   });
 
   it('serializes collection feature preference updates', () => {

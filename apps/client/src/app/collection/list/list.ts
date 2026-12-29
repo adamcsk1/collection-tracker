@@ -28,7 +28,18 @@ import {
 } from '@shared/models/api-model';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
 import { ActivatedRoute, convertToParamMap, Router } from '@angular/router';
-import { asyncScheduler, catchError, debounceTime, EMPTY, finalize, fromEvent, Observable, Subscription } from 'rxjs';
+import {
+  asyncScheduler,
+  catchError,
+  debounceTime,
+  EMPTY,
+  expand,
+  finalize,
+  fromEvent,
+  last,
+  Observable,
+  Subscription,
+} from 'rxjs';
 import { FloatActionsService } from '../../main/float-actions/float-actions-service';
 import { mainCollectionStateToken } from '../../main/main-collection-store';
 import { mainStateToken } from '../../main/main-store';
@@ -43,6 +54,7 @@ import { ItemDialog } from '../item/item-dialog/item-dialog';
 import { NewItemDialog } from '../item/new-item-dialog/new-item-dialog';
 import {
   clearCollectionItemQuery,
+  COLLECTION_ITEM_OWNER_QUERY_PARAM,
   COLLECTION_ITEM_QUERY_PARAM,
   parseCollectionItemQueryValue,
 } from '../utils/collection-item-route-util';
@@ -79,7 +91,7 @@ export class List implements OnDestroy {
   private readonly queryParamMap = toSignal(this.route.queryParamMap, {
     initialValue: convertToParamMap(this.route.snapshot.queryParams ?? {}),
   });
-  private openedItemQueryValue: string | null = null;
+  private openedItemKey: string | null = null;
   protected readonly debouncedSearchText = signal('');
   private readonly routeSearchVersion = signal(0);
   private lastRouteSearchText: string | null = null;
@@ -227,12 +239,10 @@ export class List implements OnDestroy {
 
     effect((onCleanup) => {
       const itemValue = this.queryParamMap().get(COLLECTION_ITEM_QUERY_PARAM);
+      const owner = this.queryParamMap().get(COLLECTION_ITEM_OWNER_QUERY_PARAM);
       const listType = this.listType();
-      let cancelled = false;
-      untracked(() => this.syncOpenedCollectionItem(itemValue, listType, () => cancelled));
-      onCleanup(() => {
-        cancelled = true;
-      });
+      const subscription = untracked(() => this.syncOpenedCollectionItem(itemValue, owner, listType));
+      onCleanup(() => subscription?.unsubscribe());
     });
 
     effect(() => {
@@ -292,10 +302,7 @@ export class List implements OnDestroy {
     this.scrollingIdleSubscription?.unsubscribe();
     this.floatActions.resetActions();
     this.actionButtons.reset();
-    if (this.openedItemQueryValue) {
-      this.portal.closeAll();
-      this.openedItemQueryValue = null;
-    }
+    if (this.openedItemKey) this.portal.closeAll();
   }
 
   protected onRandomPick(): void {
@@ -556,53 +563,53 @@ export class List implements OnDestroy {
 
   private syncOpenedCollectionItem(
     itemValue: string | null,
-    listType: CollectionListTypeModel,
-    isCancelled: () => boolean
-  ): void {
-    if (!itemValue) {
-      if (this.openedItemQueryValue) {
-        this.portal.closeAll();
-        this.openedItemQueryValue = null;
-      }
-      return;
+    owner: string | null,
+    listType: CollectionListTypeModel
+  ): Subscription | undefined {
+    const key = JSON.stringify([listType, itemValue, owner]);
+    if (this.openedItemKey === key) return;
+    if (this.openedItemKey) {
+      this.portal.closeAll();
+      this.openedItemKey = null;
     }
+    if (!itemValue) return;
 
     const identity = parseCollectionItemQueryValue(itemValue);
     if (!identity) {
-      this.clearInvalidItemQuery();
+      clearCollectionItemQuery(this.router, true);
       return;
     }
 
-    if (this.openedItemQueryValue === itemValue) return;
-
-    this.api
-      .getMatchedItems({
+    const matchesSelection = (item: CollectionItemModel) =>
+      item.ownerShareCode === owner && item.externalProvider === identity.source && item.externalItemId === identity.id;
+    const loadPage = (cursor?: string) =>
+      this.api.getMatchedItems({
         identities: [identity],
-        limit: 1,
+        limit: owner === null ? 1 : COLLECTION_LIST_PAGE_SIZE,
         filters: { listType },
-      })
+        cursor,
+      });
+
+    return loadPage()
       .pipe(
-        takeUntilDestroyed(this.destroyRef),
+        expand(({ items, page }) =>
+          owner !== null && page.nextCursor && !items.some(matchesSelection) ? loadPage(page.nextCursor) : EMPTY
+        ),
+        last(),
         catchError(() => {
-          if (!isCancelled()) this.clearInvalidItemQuery();
+          clearCollectionItemQuery(this.router, true);
           return EMPTY;
         })
       )
-      .subscribe((response) => {
-        if (isCancelled()) return;
-        const item = response.items[0];
-        if (!item) {
-          this.clearInvalidItemQuery();
+      .subscribe(({ items, page }) => {
+        const item = owner === null ? items[0] : items.find(matchesSelection);
+        if (!item || (owner === null && page.hasMore)) {
+          clearCollectionItemQuery(this.router, true);
           return;
         }
         this.portal.open(ItemDialog, { collectionItem: item });
-        this.openedItemQueryValue = itemValue;
+        this.openedItemKey = key;
       });
-  }
-
-  private clearInvalidItemQuery(): void {
-    this.openedItemQueryValue = null;
-    clearCollectionItemQuery(this.router, true);
   }
 
   private getFilterActions(): FloatActionFilter[] {

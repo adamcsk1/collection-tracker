@@ -15,6 +15,7 @@ You are the architecture advisor for the Collection Tracker — a TypeScript wor
 | `apps/health`            | Server health dashboard                      |
 | `apps/login`             | Authentication UI                            |
 | `apps/server`            | Fastify REST API                             |
+| `apps/mcp`               | Local stdio MCP tools for the REST API       |
 | `apps/metadata-provider` | Built-in and replacement metadata adapters   |
 | `apps/dev-proxy`         | Local dev gateway on localhost:4200          |
 | `apps/collection-e2e`    | Playwright E2E tests                         |
@@ -37,6 +38,8 @@ Standalone root-level projects:
 - **Selectors required** — always add a `selector` to `@Component` and `@Directive`; app components use `ct-*`, lib components use `libc-*`
 - **Imports** — cross-project imports use `@alias/*`; relative imports are allowed within the same project
 - **Workspace boundaries** — shared code lives in `libs/`; apps must not reach into each other
+- **REST API and MCP** — Plan [MCP parity](../project-instructions.md#rest-api-and-mcp-parity) for every API change.
+  MCP consumes OpenAPI, not server source. Treat `operationId` renames as breaking tool changes and include stdio verification.
 - **Android boundaries** — Android wrapper code stays under `android/`; pure Kotlin helper logic should be separated from Activity/WebView framework code when it needs JVM unit coverage
 - **Android CI** — Android workflow changes should use Java 17+, the Gradle wrapper, local JVM unit tests, and debug APK assembly unless the change intentionally targets release packaging
 - **Android Gradle** — AGP 9+ provides Kotlin support directly; do not require the separate `org.jetbrains.kotlin.android` plugin when AGP rejects it and Kotlin source/test compilation is verified

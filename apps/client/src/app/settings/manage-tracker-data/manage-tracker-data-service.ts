@@ -288,7 +288,7 @@ export class ManageTrackerDataService {
         );
 
         this.api
-          .deleteAllTrackingItems()
+          .deleteAllTrackedSeries()
           .pipe(take(1), takeUntilDestroyed(this.destroyRef))
           .subscribe({
             next: () => {

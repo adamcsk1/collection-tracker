@@ -7,11 +7,11 @@ import { ConfirmService } from '@services/confirm-service';
 import { EXPORT_FILE_NAME, EXPORT_MIME_TYPE } from '@shared/constants/export-import-const';
 import { UserImportApiRequestModel } from '@shared/models/api-model';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
-import { catchError, EMPTY, forkJoin, of, switchMap, tap } from 'rxjs';
+import { catchError, EMPTY, forkJoin, map, of, switchMap, tap } from 'rxjs';
 import { CollectionService } from '../../collection/collection-service';
 import { SettingsService } from '../settings-service';
+import { SettingsWriteQueue } from '../settings-write-queue';
 import { TagManagementService } from '../tag-management/tag-management-service';
-import { tagManagementStateToken } from '../../tag-management/tag-management-store';
 import {
   TAG_MANAGEMENT_EXPORT_FILE_NAME,
   TAG_MANAGEMENT_EXPORT_MIME_TYPE,
@@ -35,7 +35,7 @@ export class ExportImport {
   private readonly ngxSignalTranslate = inject(NgxSignalTranslateService);
   private readonly tagManagementService = inject(TagManagementService);
   private readonly settingsService = inject(SettingsService);
-  private readonly tagManagementState = inject(tagManagementStateToken);
+  private readonly writes = inject(SettingsWriteQueue);
   private readonly confirm = inject(ConfirmService);
   private readonly collection = inject(CollectionService);
   private readonly destroyRef = inject(DestroyRef);
@@ -62,9 +62,10 @@ export class ExportImport {
   };
 
   protected onExportCollectionData(): void {
-    this.api
-      .getUserExport()
+    this.writes
+      .waitForPendingSaves()
       .pipe(
+        switchMap(() => this.api.getUserExport()),
         takeUntilDestroyed(this.destroyRef),
         tap((exportData) => {
           const source = JSON.stringify(exportData, null, 2);
@@ -111,13 +112,26 @@ export class ExportImport {
   }
 
   protected onExportTagManagement(): void {
-    const exportData: TagManagementExportModel = {
-      type: TAG_MANAGEMENT_EXPORT_TYPE,
-      version: TAG_MANAGEMENT_EXPORT_VERSION,
-      tagManagement: this.tagManagementState.state.configs(),
-    };
-    const source = JSON.stringify(exportData, null, 2);
-    this.service.saveDownload(TAG_MANAGEMENT_EXPORT_FILE_NAME, TAG_MANAGEMENT_EXPORT_MIME_TYPE, source);
+    this.writes
+      .waitForPendingSaves()
+      .pipe(
+        switchMap(() => this.tagManagementService.preloadUserTagManagement()),
+        takeUntilDestroyed(this.destroyRef),
+        tap(() => {
+          const exportData: TagManagementExportModel = {
+            type: TAG_MANAGEMENT_EXPORT_TYPE,
+            version: TAG_MANAGEMENT_EXPORT_VERSION,
+            tagManagement: this.tagManagementService.confirmedConfigs,
+          };
+          const source = JSON.stringify(exportData, null, 2);
+          this.service.saveDownload(TAG_MANAGEMENT_EXPORT_FILE_NAME, TAG_MANAGEMENT_EXPORT_MIME_TYPE, source);
+        }),
+        catchError(() => {
+          this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementSyncError'));
+          return EMPTY;
+        })
+      )
+      .subscribe();
   }
 
   protected onImportTagManagementClick(fileInput: HTMLInputElement): void {
@@ -143,28 +157,36 @@ export class ExportImport {
       return;
     }
 
-    const storedConfigs = this.tagManagementState.state.configs();
+    this.tagManagementService
+      .mergeUserTagManagement((saved) => this.mergeImportedTags(saved, importedConfigs))
+      .pipe(
+        takeUntilDestroyed(this.destroyRef),
+        tap(() =>
+          this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementImported'))
+        ),
+        catchError(() => {
+          this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementSyncError'));
+          return EMPTY;
+        })
+      )
+      .subscribe();
+  }
+
+  private mergeImportedTags(storedConfigs: TagManagementModel, importedConfigs: TagManagementModel) {
+    if (this.destroyRef.destroyed) return EMPTY;
     const uniqueImportedConfigs = [...new Map(importedConfigs.map((config) => [config.tag, config])).values()];
     const storedTags = new Set(storedConfigs.map((config) => config.tag));
     const hasConflicts = uniqueImportedConfigs.some((config) => storedTags.has(config.tag));
-    const syncImport = (overwriteConflicts: boolean) =>
-      this.storeImportedTagManagement(storedConfigs, uniqueImportedConfigs, overwriteConflicts);
-
-    if (!hasConflicts) {
-      syncImport(false);
-      return;
-    }
-
-    this.confirm
-      .open(this.ngxSignalTranslate.translate('Confirm.ImportTagManagementConflicts'), {
-        destructive: true,
-        confirmationText: this.ngxSignalTranslate.translate('TagManagement'),
-      })
-      .pipe(
-        takeUntilDestroyed(this.destroyRef),
-        tap((overwriteConflicts) => syncImport(overwriteConflicts))
-      )
-      .subscribe();
+    const overwrite = hasConflicts
+      ? this.confirm.open(this.ngxSignalTranslate.translate('Confirm.ImportTagManagementConflicts'), {
+          destructive: true,
+          confirmationText: this.ngxSignalTranslate.translate('TagManagement'),
+        })
+      : of(false);
+    return overwrite.pipe(
+      takeUntilDestroyed(this.destroyRef),
+      map((replace) => this.service.mergeTagManagementConfigs(storedConfigs, uniqueImportedConfigs, replace))
+    );
   }
 
   private importCollectionData(source: string): void {
@@ -192,20 +214,23 @@ export class ExportImport {
   }
 
   private storeImportedCollectionData(importData: UserImportApiRequestModel): void {
-    this.api
-      .importUserExport(importData)
+    this.writes
+      .run(() =>
+        this.api.importUserExport(importData).pipe(
+          switchMap(() =>
+            forkJoin([
+              this.settingsService.preloadUserSettings(true).pipe(catchError(() => of(null))),
+              this.tagManagementService.preloadUserTagManagement(true).pipe(catchError(() => of(null))),
+            ])
+          ),
+          tap(() => this.collection.triggerReload())
+        )
+      )
       .pipe(
         takeUntilDestroyed(this.destroyRef),
-        switchMap(() =>
-          forkJoin([
-            this.settingsService.preloadUserSettings(),
-            this.tagManagementService.preloadUserTagManagement(),
-          ]).pipe(catchError(() => of(null)))
+        tap(() =>
+          this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.CollectionDataImported'))
         ),
-        tap(() => {
-          this.collection.triggerReload();
-          this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.CollectionDataImported'));
-        }),
         catchError(() => {
           this.showCollectionDataImportError();
           return EMPTY;
@@ -228,28 +253,6 @@ export class ExportImport {
         }),
         catchError(() => {
           this.showCollectionItemsImportError();
-          return EMPTY;
-        })
-      )
-      .subscribe();
-  }
-
-  private storeImportedTagManagement(
-    storedConfigs: TagManagementModel,
-    importedConfigs: TagManagementModel,
-    overwriteConflicts: boolean
-  ): void {
-    const mergedConfigs = this.service.mergeTagManagementConfigs(storedConfigs, importedConfigs, overwriteConflicts);
-
-    this.tagManagementService
-      .syncUserTagManagement(mergedConfigs)
-      .pipe(
-        takeUntilDestroyed(this.destroyRef),
-        tap(() =>
-          this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementImported'))
-        ),
-        catchError(() => {
-          this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementSyncError'));
           return EMPTY;
         })
       )

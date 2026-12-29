@@ -12,5 +12,5 @@ export type ImportedUserRequestModel = Omit<
 > & {
   version: typeof EXPORT_VERSION;
   collectionItems: ImportedCollectionItemApiModel[];
-  trackingData?: UserImportApiRequestModel['trackingData'];
+  trackingData: UserImportApiRequestModel['trackingData'];
 };

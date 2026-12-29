@@ -51,14 +51,15 @@ export const normalizeExternalIdentities = (
   return [...identities.values()];
 };
 
-export const inferCanonicalItemId = (identities: ExternalItemIdentityModel[]): string => {
+const isDiscoveryIdentity = (identity: ExternalItemIdentityModel): boolean =>
+  (identity.source === 'openlibrary' && !!normalizeWorkId(identity.id)) ||
+  (identity.source === 'musicbrainz' && identity.id.startsWith('release-group:'));
+
+export const inferCanonicalItemId = (identities: ExternalItemIdentityModel[], preferredId?: string): string => {
+  if (preferredId && identities.some(({ source, id }) => `${source}:${id}` === preferredId)) return preferredId;
   const imdbIdentity = identities.find((identity) => identity.source === 'imdb' && IMDB_SHAPED_ID.test(identity.id));
   if (imdbIdentity) return `imdb:${imdbIdentity.id.toLowerCase()}`;
-  const discoveryIdentity = identities.find(
-    (identity) =>
-      (identity.source === 'openlibrary' && normalizeWorkId(identity.id)) ||
-      (identity.source === 'musicbrainz' && identity.id.startsWith('release-group:'))
-  );
+  const discoveryIdentity = identities.find(isDiscoveryIdentity);
   if (discoveryIdentity) return `${discoveryIdentity.source}:${discoveryIdentity.id}`;
   const isbnIdentity = identities.find((identity) => identity.source === 'isbn');
   if (isbnIdentity) return `isbn:${isbnIdentity.id}`;
@@ -139,22 +140,23 @@ export const resolveCanonicalItemId = (
 ): string => {
   const identities = normalizeExternalIdentities(identitySource, identityId, externalIds);
   if (identities.length === 0) throw new Error('External provider is not supported');
+  const inferredCanonicalItemId = inferCanonicalItemId(identities);
   let resolvedCanonicalItemId: string | undefined;
+  const lookup = db.prepare(
+    `SELECT canonical_item_id
+     FROM external_item_identities
+     WHERE username_hash = ? AND external_provider = ? AND external_item_id = ?`
+  );
   for (const identity of identities) {
-    const row = db
-      .prepare(
-        `SELECT canonical_item_id
-         FROM external_item_identities
-         WHERE username_hash = ? AND external_provider = ? AND external_item_id = ?`
-      )
-      .get(usernameHash, identity.source, identity.id) as ExternalIdentityRow | undefined;
+    const row = lookup.get(usernameHash, identity.source, identity.id) as ExternalIdentityRow | undefined;
     if (row?.canonical_item_id) {
+      // An imported alias can already belong to a provider ID. Only new evidence can upgrade it.
+      if (`${identity.source}:${identity.id}` === inferredCanonicalItemId) return row.canonical_item_id;
       resolvedCanonicalItemId = resolvedCanonicalItemId
         ? pickStrongerCanonicalItemId(resolvedCanonicalItemId, row.canonical_item_id)
         : row.canonical_item_id;
     }
   }
-  const inferredCanonicalItemId = inferCanonicalItemId(identities);
   if (resolvedCanonicalItemId) {
     if (
       inferredCanonicalItemId.startsWith('openlibrary:OL') ||
@@ -177,15 +179,21 @@ export const resolveCanonicalItemIds = (
   const identities = normalizeExternalIdentities(identitySource, identityId, externalIds);
   if (identities.length === 0) return [];
   const canonicalItemIds = new Set<string>();
+  // Legacy lists can disagree about a primary even though the alias table has only one mapping.
+  const saved = db
+    .prepare(
+      `SELECT canonical_item_id FROM external_item_identities
+     WHERE username_hash = @owner AND external_provider = @source AND external_item_id = @id
+     UNION ALL
+     SELECT canonical_item_id FROM collection_items
+     WHERE username_hash = @owner AND external_provider = @source AND external_item_id = @id
+       AND canonical_item_id IS NOT NULL`
+    )
+    .pluck();
   for (const identity of identities) {
-    const row = db
-      .prepare(
-        `SELECT canonical_item_id
-         FROM external_item_identities
-         WHERE username_hash = ? AND external_provider = ? AND external_item_id = ?`
-      )
-      .get(usernameHash, identity.source, identity.id) as ExternalIdentityRow | undefined;
-    if (row?.canonical_item_id) canonicalItemIds.add(row.canonical_item_id);
+    for (const canonicalId of saved.all({ owner: usernameHash, ...identity }) as string[]) {
+      canonicalItemIds.add(canonicalId);
+    }
   }
 
   for (const identity of identities) {
@@ -258,71 +266,48 @@ export const upsertExternalItemIdentities = (
   canonicalItemId: string,
   externalProvider: string,
   externalItemId: string,
-  externalIds: ExternalItemIdentityModel[] = []
+  externalIds: ExternalItemIdentityModel[] = [],
+  writtenItemId = 0
 ): void => {
   const identities = normalizeExternalIdentities(externalProvider, externalItemId, externalIds);
   if (identities.length === 0) return;
 
-  // A work/group can link multiple saved editions. Never merge those existing records or steal their aliases.
-  if (
-    identities.some(
-      (identity) =>
-        (identity.source === 'openlibrary' && normalizeWorkId(identity.id)) ||
-        (identity.source === 'musicbrainz' && identity.id.startsWith('release-group:'))
-    )
-  ) {
-    const insert = db.prepare(
-      `INSERT INTO external_item_identities
-        (username_hash, canonical_item_id, external_provider, external_item_id, source_confidence)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(username_hash, external_provider, external_item_id) DO NOTHING`
-    );
-    for (const identity of identities) {
-      insert.run(
-        usernameHash,
-        canonicalItemId,
-        identity.source,
-        identity.id,
-        identity.source === externalProvider ? 'primary' : 'alias'
-      );
-    }
-    return;
-  }
-
+  const hasDiscoveryIdentity = identities.some(isDiscoveryIdentity);
+  let identitiesChanged = false;
   let targetCanonicalItemId = canonicalItemId;
   const existingCanonicalItemIds = new Set<string>();
+  const lookup = db.prepare(
+    `SELECT canonical_item_id FROM external_item_identities
+     WHERE username_hash = ? AND external_provider = ? AND external_item_id = ?`
+  );
   for (const identity of identities) {
-    const existingRow = db
-      .prepare(
-        `SELECT canonical_item_id, source_confidence
-         FROM external_item_identities
-         WHERE username_hash = ? AND external_provider = ? AND external_item_id = ?`
-      )
-      .get(usernameHash, identity.source, identity.id) as ExternalIdentityRow | undefined;
-    if (existingRow?.canonical_item_id) {
-      existingCanonicalItemIds.add(existingRow.canonical_item_id);
-      targetCanonicalItemId = pickStrongerCanonicalItemId(targetCanonicalItemId, existingRow.canonical_item_id);
+    const existing = lookup.get(usernameHash, identity.source, identity.id) as ExternalIdentityRow | undefined;
+    if (!existing) {
+      identitiesChanged = true;
+      continue;
     }
+    existingCanonicalItemIds.add(existing.canonical_item_id);
+    if (!hasDiscoveryIdentity)
+      targetCanonicalItemId = pickStrongerCanonicalItemId(targetCanonicalItemId, existing.canonical_item_id);
   }
-  targetCanonicalItemId = pickStrongerCanonicalItemId(targetCanonicalItemId, inferCanonicalItemId(identities));
-
-  for (const existingCanonicalItemId of existingCanonicalItemIds) {
-    if (existingCanonicalItemId === targetCanonicalItemId) continue;
-    if (pickStrongerCanonicalItemId(existingCanonicalItemId, targetCanonicalItemId) === targetCanonicalItemId) {
-      rewriteCanonicalItemId(db, usernameHash, existingCanonicalItemId, targetCanonicalItemId);
+  // A work/group cannot merge saved editions, but new IMDb evidence still upgrades a single mapping across lists.
+  if (!hasDiscoveryIdentity || (existingCanonicalItemIds.size === 1 && targetCanonicalItemId.startsWith('imdb:'))) {
+    for (const existingCanonicalItemId of existingCanonicalItemIds) {
+      if (getCanonicalItemIdStrength(targetCanonicalItemId) > getCanonicalItemIdStrength(existingCanonicalItemId)) {
+        rewriteCanonicalItemId(db, usernameHash, existingCanonicalItemId, targetCanonicalItemId);
+        identitiesChanged = true;
+      }
     }
   }
 
   const statement = db.prepare(
     `INSERT INTO external_item_identities
       (username_hash, canonical_item_id, external_provider, external_item_id, source_confidence)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(username_hash, external_provider, external_item_id) DO UPDATE SET
-       canonical_item_id = excluded.canonical_item_id,
-       source_confidence = CASE
-         WHEN excluded.source_confidence = 'primary' THEN excluded.source_confidence
-         ELSE external_item_identities.source_confidence
-       END`
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(username_hash, external_provider, external_item_id) DO UPDATE SET
+        source_confidence = 'primary'
+      WHERE external_item_identities.canonical_item_id = excluded.canonical_item_id
+        AND excluded.source_confidence = 'primary'`
   );
 
   for (const identity of identities) {
@@ -333,6 +318,13 @@ export const upsertExternalItemIdentities = (
       identity.id,
       identity.source === externalProvider ? 'primary' : 'alias'
     );
+  }
+  // Other list copies expose the same live aliases, but their saved content hashes did not change.
+  if (identitiesChanged) {
+    db.prepare(
+      `UPDATE collection_items SET tracking_revision = tracking_revision + 1
+       WHERE username_hash = ? AND canonical_item_id = ? AND id <> ?`
+    ).run(usernameHash, targetCanonicalItemId, writtenItemId);
   }
 };
 

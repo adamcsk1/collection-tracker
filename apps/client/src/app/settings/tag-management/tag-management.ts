@@ -1,13 +1,4 @@
-import {
-  ChangeDetectionStrategy,
-  Component,
-  computed,
-  DestroyRef,
-  effect,
-  inject,
-  signal,
-  untracked,
-} from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, DestroyRef, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Callout } from '@components/callout/callout';
 import { Input } from '@components/input/input';
@@ -16,7 +7,7 @@ import { ApiService } from '@services/api/api-service';
 import { apiStateToken } from '@services/api/api-store';
 import { ConfirmService } from '@services/confirm-service';
 import { NgxSignalTranslateService } from 'ngx-signal-translate';
-import { catchError, EMPTY, of, switchMap, tap } from 'rxjs';
+import { catchError, EMPTY, finalize, map, of, switchMap, tap } from 'rxjs';
 import { TagManagementCard } from './tag-management-card/tag-management-card';
 import { TagManagementModel } from './tag-management-model';
 import { TagManagementService } from './tag-management-service';
@@ -47,6 +38,7 @@ export class TagManagement {
   };
   protected readonly apiLoadNetworkStatus = this.apiState.state.loadNetworkStatus;
   protected readonly filterText = signal('');
+  protected readonly renaming = signal(false);
   protected readonly tagManagement = computed<TagManagementModel>(() => {
     const storedConfigs = this.tagManagementState.state.configs();
     const uniqueTags = this.uniqueTags();
@@ -69,19 +61,6 @@ export class TagManagement {
 
   constructor() {
     this.loadUniqueTags().pipe(takeUntilDestroyed(this.destroyRef)).subscribe();
-
-    const effectRef = effect(() => {
-      let storedConfigs = this.tagManagementState.state.configs();
-      const uniqueTags = this.uniqueTags();
-
-      if (uniqueTags.length > 0 && storedConfigs.length > 0) {
-        const prunedConfigs = storedConfigs.filter((config) => uniqueTags.includes(config.tag));
-        if (prunedConfigs.length !== storedConfigs.length) {
-          untracked(() => this.storeTagManagement(prunedConfigs, false));
-        }
-        effectRef.destroy();
-      }
-    });
   }
 
   protected onTagColorChange(tag: string, color: string): void {
@@ -171,16 +150,11 @@ export class TagManagement {
     this.storeTagManagement(updatedConfigs);
   }
 
-  private storeTagManagement(configs: TagManagementModel, showSuccessToast = true): void {
+  private storeTagManagement(configs: TagManagementModel): void {
     this.tagManagementService
       .syncUserTagManagement(configs)
       .pipe(
-        takeUntilDestroyed(this.destroyRef),
-        tap(() => {
-          if (showSuccessToast) {
-            this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementSaved'));
-          }
-        }),
+        tap(() => this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementSaved'))),
         catchError(() => {
           this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagManagementSyncError'));
           return EMPTY;
@@ -190,13 +164,19 @@ export class TagManagement {
   }
 
   private renameTag(oldTag: string, newTag: string): void {
+    this.renaming.set(true);
     this.tagManagementService
       .renameTag(oldTag, newTag)
       .pipe(
-        takeUntilDestroyed(this.destroyRef),
-        switchMap((response) =>
-          response.renamedItemCount === 0 ? of(response) : this.loadUniqueTags().pipe(switchMap(() => of(response)))
-        ),
+        switchMap((response) => {
+          if (this.destroyRef.destroyed) return EMPTY;
+          if (response.renamedItemCount === 0) return of(response);
+          return this.loadUniqueTags().pipe(
+            takeUntilDestroyed(this.destroyRef),
+            map(() => response)
+          );
+        }),
+        finalize(() => this.renaming.set(false)),
         tap((response) => {
           if (response.renamedItemCount === 0) {
             this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.TagRenameNoOwnedItems'));
@@ -214,12 +194,13 @@ export class TagManagement {
   }
 
   private loadUniqueTags(): ReturnType<ApiService['getStatistics']> {
-    return this.api.getStatistics().pipe(
+    return this.api.getStatistics({ exactTags: true }).pipe(
       tap((statistics) => {
         const tags = statistics.charts.tagCounts.map((tagCount) => tagCount.tag);
         this.uniqueTags.set([...new Set(tags)].sort((a, b) => a.length - b.length));
       }),
       catchError(() => {
+        this.uniqueTags.set([]);
         this.toastState.setState('message', this.ngxSignalTranslate.translate('Toast.LoadStatisticsError'));
         return EMPTY;
       })

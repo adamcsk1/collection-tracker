@@ -229,6 +229,26 @@ A typical setup is:
 
 The bundled nginx proxy ignores incoming forwarded-IP headers by default, and Fastify trusts only its loopback nginx. When an outer reverse proxy is the only route to the container, set `TRUSTED_PROXY_CIDRS` to the proxy addresses as seen by the container. Nginx will then resolve the original client from `X-Forwarded-For`, while headers from any other sender remain untrusted.
 
+Forward the original encoded API path and query string without decoding them. For example, `catalog%2F123` identifies
+one item, not two path segments. The bundled nginx proxy strips only the configured `BASE_PATH`. This works at the
+root, with a prefix like `/media` or `/api`, and with nested paths like `/tools/media`. With `BASE_PATH=/api`,
+the public health URL is `/api/api/v1/health`.
+
+Allow a 16 KiB request line on outer proxies, matching the bundled nginx `large_client_header_buffers 4 16k`.
+Scoped deletes can carry two percent-encoded 512-character IDs. For [collection search](./server.md#collection-search),
+filters and alphabetical cursors together can exceed even 16 KiB. Forward `POST /api/v1/collection-items/search`:
+the browser and MCP use it when the encoded URL exceeds 8,000 characters. For [duplicate checks](./server.md#duplicate-checks)
+with aliases, use `POST /api/v1/collection-items/exists`. Both read-only routes accept JSON bodies up to 1 MiB.
+
+Allow 50 MiB request bodies on `POST /api/v1/users/me/imports` so that full backups can be restored. The bundled
+proxy applies that limit only to this path, including under `BASE_PATH`. Allow 7 MiB on `PUT /api/v1/users/me/avatar`
+for a base64-encoded 5 MiB image. Photo recognition keeps its 14 MiB limit and other API requests keep nginx's
+1 MiB default.
+
+For [MCP write compatibility](./mcp.md#write-compatibility), forward `HEAD` requests to the API health endpoint
+without caching them. Preserve the `X-Tracker-Write-Contract` response header and the request `Content-Type` even
+on bodyless `POST`, `PUT` and `DELETE` requests. Do not rewrite the versioned media type to `application/json`.
+
 For example, use `TRUSTED_PROXY_CIDRS=172.18.0.0/16` when the outer proxy is attached to a dedicated Docker network with that subnet. For a host-level proxy, use the host gateway address or CIDR visible from the container. Trust the narrowest range possible, and keep port `3001` private so clients cannot connect through an address in the trusted range.
 
 This is the recommended deployment model for secure cookie handling, TLS certificates, and standard production traffic management.
@@ -238,5 +258,7 @@ This is the recommended deployment model for secure cookie handling, TLS certifi
 - The runtime image is based on `node:26.12.1-slim`.
 - The image proxy permits four concurrent uncached fetches and queues up to 32 more for 10 seconds. Queue saturation or wait timeout returns `503 Service Unavailable` with `Retry-After` guidance; only actual per-IP rate limiting returns `429 Too Many Requests`. It applies one 30-second deadline across DNS resolution and all redirects, rejects empty images, and limits each image to 10 MiB. It evicts least-recently-accessed entries to keep the cache within 512 MiB including estimated metadata/filesystem overhead and 10,000 entries. Cached originals also get `card` and `background` WebP thumbnails in the background; missing variants do not block container startup or image reads. These limits are fixed; only the per-IP request rate is configurable.
 - [`docker/entrypoint.sh`](../docker/entrypoint.sh) prepares the mounted `/data` volume and then drops privileges to the configured non-root `APP_UID`/`APP_GID`.
+- Run `nginx -t` as the same runtime user, not as root. Running it as root can change ownership of nginx's
+  temporary directories and cause larger uploads to fail with `500`. Restart the container to restore ownership.
 - Run `npm run test:docker-lifecycle` from a Bash environment with Docker available to verify first start, generated secrets, authentication, restart, and data persistence. `DOCKER_LIFECYCLE_IMAGE` and `DOCKER_LIFECYCLE_METADATA_IMAGE` reuse existing local images.
 - Release packaging details are covered in [Release packaging](./release.md).

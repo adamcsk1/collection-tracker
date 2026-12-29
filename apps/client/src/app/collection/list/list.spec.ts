@@ -1285,6 +1285,59 @@ describe('List', () => {
     expect(portal.open).toHaveBeenCalledWith(ItemDialog, { collectionItem: matchedItem });
   });
 
+  it('finds the selected owner across pages and reopens the same identity for a different owner', async () => {
+    const mine = buildItem('Mine', 'tt-shared');
+    const shared = { ...buildItem('Shared', 'tt-shared'), ownerShareCode: 'other-code' };
+    const alias = { ...shared, externalItemId: 'tt-alias' };
+    api.getMatchedItems
+      .mockReturnValueOnce(of({ items: [mine, alias], page: { hasMore: true, nextCursor: 'next' } }))
+      .mockReturnValueOnce(of({ items: [shared], page: { hasMore: false, nextCursor: null } }))
+      .mockReturnValueOnce(of({ items: [shared, mine], page: { hasMore: false, nextCursor: null } }));
+
+    queryParamMap.next(convertToParamMap({ item: 'omdb:tt-shared', itemOwner: shared.ownerShareCode }));
+    await fixture.whenStable();
+
+    expect(api.getMatchedItems).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: 'next' }));
+    expect(portal.open).toHaveBeenCalledExactlyOnceWith(ItemDialog, { collectionItem: shared });
+
+    queryParamMap.next(convertToParamMap({ item: 'omdb:tt-shared', itemOwner: mine.ownerShareCode }));
+    await fixture.whenStable();
+
+    expect(portal.open).toHaveBeenLastCalledWith(ItemDialog, { collectionItem: mine });
+  });
+
+  it.each([
+    { itemOwner: 'revoked-code', hasMore: false },
+    { itemOwner: null, hasMore: true },
+  ])('does not open a different owner or an ambiguous older link ($itemOwner)', async ({ itemOwner, hasMore }) => {
+    api.getMatchedItems.mockReturnValue(
+      of({ items: [buildItem('Mine', 'tt-shared')], page: { hasMore, nextCursor: hasMore ? 'next' : null } })
+    );
+    queryParamMap.next(convertToParamMap({ item: 'omdb:tt-shared', ...(itemOwner ? { itemOwner } : {}) }));
+    await fixture.whenStable();
+
+    expect(portal.open).not.toHaveBeenCalled();
+    expect(router.navigate).toHaveBeenCalledWith([], {
+      queryParams: { item: null, itemOwner: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+  });
+
+  it('cancels the pending item request when navigation clears the link', async () => {
+    const matches = new Subject<CollectionItemsPageModel>();
+    api.getMatchedItems.mockReturnValue(matches);
+    queryParamMap.next(convertToParamMap({ item: 'omdb:tt-deep', itemOwner: 'own-code' }));
+    await fixture.whenStable();
+    expect(matches.observed).toBe(true);
+
+    queryParamMap.next(convertToParamMap({}));
+    await fixture.whenStable();
+
+    expect(matches.observed).toBe(false);
+    expect(portal.open).not.toHaveBeenCalled();
+  });
+
   it('closes the opened item when the item query param is cleared', () => {
     const matchedItem = buildItem('Deep Link', 'tt-deep');
     api.getMatchedItems.mockReturnValue(
@@ -1307,7 +1360,7 @@ describe('List', () => {
 
     expect(api.getMatchedItems).not.toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -1320,7 +1373,7 @@ describe('List', () => {
     fixture.detectChanges();
 
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
@@ -1335,7 +1388,7 @@ describe('List', () => {
 
     expect(portal.open).not.toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: null },
+      queryParams: { item: null, itemOwner: null },
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });

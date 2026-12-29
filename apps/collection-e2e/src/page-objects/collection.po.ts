@@ -146,6 +146,7 @@ export const createCollectionPage = (page: Page) => {
     // Float buttons
     getShowFunctionsButton: () => page.getByTestId('show-functions'),
     getHideFunctionsButton: () => page.getByTestId('hide-functions'),
+    getCollectionActionsPopup: () => page.getByTestId('collection-actions-popup'),
     getAddNewButton: () => page.getByTestId('add-new'),
     getRandomPickButton: () => page.getByTestId('random-pick'),
     getScrollToTopButton: () => page.getByTestId('scroll-to-top'),

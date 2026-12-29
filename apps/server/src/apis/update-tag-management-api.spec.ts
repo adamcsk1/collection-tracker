@@ -115,6 +115,40 @@ describe('update-tag-management-api', () => {
     });
   });
 
+  it.each(['duplicate', 'tag', 'color', 'count'] as const)(
+    'rejects invalid %s before changing the existing configuration',
+    async (invalid) => {
+      const db = getDatabase();
+      db.prepare('INSERT INTO users (username_hash, user_token_hash) VALUES (?, ?)').run('user', 'token');
+      db.prepare(
+        `INSERT INTO tag_configs (username_hash, tag, color, use_for_image_border, use_for_text_color, use_for_image_badge, weight)
+       VALUES ('user', '#old', NULL, 0, 0, 0, 1)`
+      ).run();
+      const tag = {
+        tag: '#new',
+        color: null,
+        useForImageBorder: true,
+        useForTextColor: false,
+        useForImageBadge: false,
+        weight: 1,
+      };
+      const response = mockResponse();
+      const bodies = {
+        duplicate: [tag, { ...tag, weight: 2 }],
+        tag: [{ ...tag, tag: 'x'.repeat(257) }],
+        color: [{ ...tag, color: 'x'.repeat(65) }],
+        count: Array.from({ length: 1001 }, (_, index) => ({ ...tag, tag: `#${index}` })),
+      };
+      const { app, handlerPromise } = buildApp({ usernameHash: 'user', body: bodies[invalid] }, response);
+      const { register } = await import('./update-tag-management-api');
+      register(app);
+
+      await handlerPromise();
+      expect(response.code).toHaveBeenCalledWith(400);
+      expect(db.prepare('SELECT tag FROM tag_configs').all()).toEqual([{ tag: '#old' }]);
+    }
+  );
+
   it('accepts null color values', async () => {
     const response = mockResponse();
     const request: any = {

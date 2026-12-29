@@ -54,6 +54,7 @@ export const isCollectionItemsQueryValid = (
 ): query is Record<string, unknown> & { cursor?: string; limit?: string } =>
   isOptionalString(query.search) &&
   isActivityQueryValid(query) &&
+  isOptionalMember(query.listFormat, ['repeated']) &&
   isOptionalStringList(query.tags) &&
   isOptionalStringList(query.genres) &&
   isOptionalMember(query.tagMode, ['any', 'all']) &&
@@ -68,13 +69,10 @@ export const isCollectionItemsQueryValid = (
   (query.cursor === undefined || isCursorToken(query.cursor)) &&
   (query.limit === undefined || isCanonicalCollectionQueryLimit(query.limit));
 
-export const parseList = (value: unknown): string[] | undefined => {
-  if (Array.isArray(value)) return value.flatMap((entry) => parseList(entry) ?? []);
+export const parseList = (value: unknown, repeated = false): string[] | undefined => {
+  if (Array.isArray(value)) return value.flatMap((entry) => parseList(entry, repeated) ?? []);
   if (typeof value !== 'string') return;
-  const values = value
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean);
+  const values = (repeated ? [value] : value.split(',')).map((entry) => entry.trim()).filter(Boolean);
   return values.length ? values : undefined;
 };
 
@@ -117,13 +115,13 @@ export const parseNumber = (value: unknown, fallback: number): number => {
 };
 
 export const parseFilters = (query: Record<string, unknown>): CollectionItemFiltersApiModel => {
-  const tags = parseList(query.tags);
+  const repeated = query.listFormat === 'repeated';
   const listType = parseListType(query.listType);
 
   return {
     search: typeof query.search === 'string' ? query.search : undefined,
-    tags,
-    genres: parseList(query.genres),
+    tags: parseList(query.tags, repeated),
+    genres: parseList(query.genres, repeated),
     tagMode: parseTagMode(query.tagMode),
     type: parseType(query.type),
     favorite: parseBoolean(query.favorite),

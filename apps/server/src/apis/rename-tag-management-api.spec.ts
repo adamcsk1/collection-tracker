@@ -71,6 +71,25 @@ describe('rename-tag-management-api', () => {
     }
   });
 
+  it('allows repairing a legacy long tag but rejects making another unrestorable one', async () => {
+    insertUser('user');
+    const itemId = insertItem('user', 'tt-rename');
+    const oldTag = '#'.padEnd(257, 'x');
+    const db = getDatabase();
+    db.prepare('INSERT INTO collection_item_tags (item_id, tag) VALUES (?, ?)').run(itemId, oldTag);
+    const rename = async (newTag: string) => {
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp({ usernameHash: 'user', body: { oldTag, newTag } }, response);
+      (await import('./rename-tag-management-api')).register(app);
+      await handlerPromise();
+      return response;
+    };
+    expect((await rename('x'.repeat(257))).code).toHaveBeenCalledWith(400);
+    expect(db.prepare('SELECT tag FROM collection_item_tags').pluck().get()).toBe(oldTag);
+    await rename('#fixed');
+    expect(db.prepare('SELECT tag FROM collection_item_tags').pluck().get()).toBe('#fixed');
+  });
+
   it('renames collection item tags and tag management for the current user', async () => {
     const response = mockResponse();
     const request: any = { body: { oldTag: '  #old  ', newTag: '  #new  ' }, usernameHash: 'user' };

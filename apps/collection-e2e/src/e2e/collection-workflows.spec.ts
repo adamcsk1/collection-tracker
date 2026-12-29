@@ -3,6 +3,12 @@ import { createCollectionPage } from '../page-objects/collection.po';
 import { createMessageDialog } from '../page-objects/message-dialog.po';
 import { expect, test } from '../support/test';
 
+const waitForLayout = async (element: Element) => {
+  // Angular can attach the enter animation after the first full-size layout.
+  await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  await Promise.all(element.getAnimations().map((animation) => animation.finished));
+};
+
 test.describe('Collection workflow regressions', () => {
   test.beforeEach(async ({ autoLogin }) => {
     await autoLogin();
@@ -230,7 +236,7 @@ test.describe('Collection workflow regressions', () => {
       await collection.visit();
       const toolbar = page.getByTestId('float-search-bar');
       const add = collection.getAddNewButton();
-      const toggle = page.getByTestId('show-functions');
+      const toggle = collection.getShowFunctionsButton();
       await expect(add).toBeVisible();
       await expect(toggle).toBeVisible();
       const addBounds = await add.boundingBox();
@@ -242,14 +248,15 @@ test.describe('Collection workflow regressions', () => {
       await page.screenshot({ path: testInfo.outputPath('toolbar-expanded.png') });
       await toggle.click();
       await expect(collection.getOrderByAlphabetButton()).toBeVisible();
-      const popup = page.getByTestId('collection-actions-popup');
-      await expect.poll(async () => (await popup.boundingBox())?.width ?? 0).toBeCloseTo(Math.min(384, width - 32), 1);
+      const popup = collection.getCollectionActionsPopup();
+      await popup.evaluate(waitForLayout);
       const popupBounds = await popup.boundingBox();
+      expect(popupBounds!.width).toBeCloseTo(Math.min(384, width - 32), 1);
       expect(popupBounds!.width).toBeGreaterThanOrEqual(250);
       expect(popupBounds!.x).toBeGreaterThanOrEqual(0);
       expect(popupBounds!.x + popupBounds!.width).toBeLessThanOrEqual(width);
       await page.screenshot({ path: testInfo.outputPath('toolbar-actions.png') });
-      await page.getByTestId('hide-functions').click();
+      await collection.getHideFunctionsButton().click();
       await collection.openNewItemDialog();
       const frame = page.getByTestId('dialog-frame').last();
       await expect(frame).toHaveClass(/content-sized/);
@@ -263,10 +270,7 @@ test.describe('Collection workflow regressions', () => {
       await collection.getNewItemManualModeButton().click();
       await expect(collection.getNewItemManualHint()).toBeVisible();
       await expect(collection.getNewItemManualTitleInput()).toBeVisible();
-      await frame.evaluate(async (element) => {
-        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-        await Promise.all(element.getAnimations().map((animation) => animation.finished));
-      });
+      await frame.evaluate(waitForLayout);
       const hint = await collection.getNewItemManualHint().boundingBox();
       const title = await collection.getNewItemManualTitleInput().boundingBox();
       expect(title!.y).toBeGreaterThanOrEqual(hint!.y + hint!.height + 12);

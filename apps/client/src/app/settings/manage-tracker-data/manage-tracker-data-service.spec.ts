@@ -26,7 +26,7 @@ describe('ManageTrackerDataService', () => {
     markAllMusicAsCompleted: ReturnType<typeof vi.fn>;
     markAllMusicAsUncompleted: ReturnType<typeof vi.fn>;
     deleteAllCompletedMovies: ReturnType<typeof vi.fn>;
-    deleteAllTrackingItems: ReturnType<typeof vi.fn>;
+    deleteAllTrackedSeries: ReturnType<typeof vi.fn>;
     deleteAllBooksItems: ReturnType<typeof vi.fn>;
     deleteAllMusicItems: ReturnType<typeof vi.fn>;
   };
@@ -44,7 +44,7 @@ describe('ManageTrackerDataService', () => {
       markAllMusicAsCompleted: vi.fn(() => of({ changedCount: 2 })),
       markAllMusicAsUncompleted: vi.fn(() => of({ changedCount: 1 })),
       deleteAllCompletedMovies: vi.fn(() => of({ changedCount: 2 })),
-      deleteAllTrackingItems: vi.fn(() => of({ changedCount: 3 })),
+      deleteAllTrackedSeries: vi.fn(() => of({ changedCount: 3 })),
       deleteAllBooksItems: vi.fn(() => of({ changedCount: 4 })),
       deleteAllMusicItems: vi.fn(() => of({ changedCount: 4 })),
     };
@@ -311,7 +311,7 @@ describe('ManageTrackerDataService', () => {
       destructive: true,
       confirmationText: 'Dialog.Scope.Series',
     });
-    expect(api.deleteAllTrackingItems).toHaveBeenCalledTimes(1);
+    expect(api.deleteAllTrackedSeries).toHaveBeenCalledTimes(1);
     expect(collectionService.triggerReload).toHaveBeenCalledTimes(1);
     const toast = TestBed.inject(toastStateToken) as NgxSimpleSignalStoreService<ToastState>;
     expect(toast.state.message()).toBe('Toast.RemovedTrackedSeriesData');
@@ -354,10 +354,10 @@ describe('ManageTrackerDataService', () => {
   });
 
   it('shows error toast when removing tracked series data fails', () => {
-    api.deleteAllTrackingItems = vi.fn(() => throwError(() => new Error('fail')));
+    api.deleteAllTrackedSeries = vi.fn(() => throwError(() => new Error('fail')));
     service.removeAllTrackedSeriesData();
 
-    expect(api.deleteAllTrackingItems).toHaveBeenCalledTimes(1);
+    expect(api.deleteAllTrackedSeries).toHaveBeenCalledTimes(1);
     const toast = TestBed.inject(toastStateToken) as NgxSimpleSignalStoreService<ToastState>;
     expect(toast.state.message()).toBe('Toast.RemovingTrackedSeriesDataWithErrors');
     expect(collectionService.triggerReload).not.toHaveBeenCalled();

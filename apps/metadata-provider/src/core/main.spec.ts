@@ -25,6 +25,7 @@ vi.mock('./external-metadata-config', () => ({
 vi.mock('./logger', () => ({ errorLog: mocks.errorLog, infoLog: vi.fn() }));
 vi.mock('./request-logging', () => ({ registerRequestLogging: mocks.registerRequestLogging }));
 
+import fastify from 'fastify';
 import { main } from './main';
 
 describe('main', () => {
@@ -62,5 +63,21 @@ describe('main', () => {
     expect(mocks.listen).not.toHaveBeenCalled();
     expect(mocks.errorLog).toHaveBeenCalledWith('Metadata provider start error (invalid external metadata config)');
     expect(exit).toHaveBeenCalledWith(1);
+  });
+
+  it('routes IDs through 512 characters with the production Fastify options', async () => {
+    mocks.getExternalMetadataConfig.mockReturnValue({});
+    await main();
+    const { default: createApp } = await vi.importActual<typeof import('fastify')>('fastify');
+    const app = createApp(vi.mocked(fastify).mock.calls[0][0]);
+    app.get('/items/:id', () => 'ok');
+    try {
+      for (const length of [100, 101, 512, 513]) {
+        const response = await app.inject(`/items/tt${'1'.repeat(length - 2)}`);
+        expect(response.statusCode).toBe(length <= 512 ? 200 : 414);
+      }
+    } finally {
+      await app.close();
+    }
   });
 });

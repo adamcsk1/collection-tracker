@@ -2,6 +2,8 @@ import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
 import { API_PREFIX } from '@shared/constants/api-const';
 import { getDatabase } from '../core/database/database';
+import { findCollectionItemByExternalId } from '../core/database/repositories/collection';
+import { getApiItemHash } from '../core/database/repositories/collection/collection-mapper';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { insertLibraryShare } from '../../test/mocks/share-mock';
 import { replaceCollectionItemSelections, upsertShare } from '../core/database/repositories/share-repository';
@@ -70,6 +72,35 @@ describe('delete-api', () => {
     vi.clearAllMocks();
   });
 
+  it('deletes only the exact item when a stale alias points to another item with the same hash', async () => {
+    insertItem();
+    const db = getDatabase();
+    db.prepare(
+      `INSERT INTO collection_items
+      (username_hash, external_provider, external_item_id, canonical_item_id, title, title_lower, year, description, image, content_hash)
+      VALUES ('user', 'omdb', 'other', 'omdb:other', '', '', '', '', '', 'abc123')`
+    ).run();
+    db.prepare(
+      `INSERT INTO external_item_identities
+      (username_hash, canonical_item_id, external_provider, external_item_id)
+      VALUES ('user', 'omdb:other', 'omdb', 'tt-delete')`
+    ).run();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-delete' },
+        query: { hash: 'abc123' },
+      },
+      response
+    );
+    const { register } = await import('./delete-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(204);
+    expect(db.prepare('SELECT external_item_id FROM collection_items').pluck().all()).toEqual(['other']);
+  });
+
   it('returns 400 when hash query param is missing', async () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-delete' },
@@ -86,9 +117,12 @@ describe('delete-api', () => {
     expect(response.code).toHaveBeenCalledWith(400);
   });
 
-  it('returns 400 when external provider is unsupported', async () => {
+  it.each([
+    { externalIdentitySource: 'tmdb', externalIdentityId: '603' },
+    { externalIdentitySource: 'openlibrary', externalIdentityId: 'OL123' },
+  ])('returns 400 for invalid $externalIdentitySource identity', async (params) => {
     const request: any = {
-      params: { externalIdentitySource: 'tmdb', externalIdentityId: '603' },
+      params,
       query: { hash: 'abc123' },
       usernameHash: 'user',
     };
@@ -163,11 +197,39 @@ describe('delete-api', () => {
     expect(response.code).toHaveBeenCalledWith(204);
   });
 
+  it.each([
+    { sourceExternalProvider: 'omdb', sourceExternalItemId: 'source' },
+    { listType: 'series' },
+    { listType: ['tracking', 'wishlist'] },
+    { ownerShareCode: ['first', 'second'] },
+    { ownerShareCode: ' ' },
+  ])('does not default to the caller’s library for an invalid delete scope %j', async (scope) => {
+    insertItem();
+    const db = getDatabase();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-delete' },
+        query: { hash: 'abc123', ...scope },
+      },
+      response
+    );
+    const { register } = await import('./delete-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(db.prepare("SELECT 1 FROM collection_items WHERE list_type = 'library'").get()).toBeDefined();
+  });
+
   it('deletes a tracking item when listType is provided', async () => {
     insertTypedItem('tracking');
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-delete' },
-      query: { hash: 'abc123', listType: 'tracking' },
+      query: {
+        hash: getApiItemHash(findCollectionItemByExternalId(getDatabase(), 'user', 'omdb', 'tt-delete', 'tracking')!),
+        listType: 'tracking',
+      },
       usernameHash: 'user',
     };
     const response = mockResponse();
@@ -194,7 +256,10 @@ describe('delete-api', () => {
     ).run('user', 'imdb:tt0133093', 'imdb', 'tt0133093', 'alias');
     const request: any = {
       params: { externalIdentitySource: 'imdb', externalIdentityId: 'tt0133093' },
-      query: { hash: 'abc123', listType: 'tracking' },
+      query: {
+        hash: getApiItemHash(findCollectionItemByExternalId(db, 'user', 'omdb', 'tt0133093', 'tracking')!),
+        listType: 'tracking',
+      },
       usernameHash: 'user',
     };
     const response = mockResponse();

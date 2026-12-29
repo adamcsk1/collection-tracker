@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { getDatabase } from '../database';
 import { insertLibraryShare } from '../../../../test/mocks/share-mock';
+import { findCollectionItemByExternalId } from './collection/collection-read-repository';
 import {
+  copySeriesRowToTracking,
   copySeriesToTracking,
   deleteAllTrackingItems,
   findOwnTrackingItems,
@@ -124,7 +126,29 @@ describe('watching-repository', () => {
     expect(count.count).toBe(1);
   });
 
-  it('returns existing tracker item by provider identity when legacy IMDb IDs differ', () => {
+  it('keeps an up-next series when its tracking identity belongs to a movie', () => {
+    insertUser('user');
+    insertItem('user', 'tt-1', [], 'up-next');
+    insertItem('user', 'tt-1', [], 'tracking', { contentType: 'movie' });
+    const db = getDatabase();
+    const source = findCollectionItemByExternalId(db, 'user', 'omdb', 'tt-1', 'up-next')!;
+    expect(copySeriesRowToTracking(db, 'user', source, true)).toBeNull();
+    expect(findCollectionItemByExternalId(db, 'user', 'omdb', 'tt-1', 'up-next')).toEqual(source);
+  });
+
+  it('reports creation only once when copying a shared up-next series and keeps the owner row', () => {
+    insertUser('user');
+    insertUser('owner');
+    insertItem('owner', 'tt-1', [], 'up-next');
+    const db = getDatabase();
+    const source = findCollectionItemByExternalId(db, 'owner', 'omdb', 'tt-1', 'up-next')!;
+    const first = copySeriesRowToTracking(db, 'user', source, true);
+    expect(first).toMatchObject({ created: true, item: { listType: 'tracking' } });
+    expect(copySeriesRowToTracking(db, 'user', source, true)).toEqual({ created: false, item: first?.item });
+    expect(findCollectionItemByExternalId(db, 'owner', 'omdb', 'tt-1', 'up-next')).toEqual(source);
+  });
+
+  it('rejects a matching provider identity with two saved canonical IDs', () => {
     insertUser('user');
     insertItem('user', 'tt-library', ['#series'], 'library', { externalItemId: 'provider-series-1' });
     insertItem('user', 'tt-tracker', ['#series'], 'tracking', { externalItemId: 'provider-series-1' });
@@ -132,7 +156,8 @@ describe('watching-repository', () => {
 
     const result = copySeriesToTracking(db, 'user', 'user', 'tt-library', 'library');
 
-    expect(result).toEqual(expect.objectContaining({ IMDbId: 'tt-tracker', listType: 'tracking' }));
+    expect(result).toBeNull();
+    expect(findTrackingItemsForLibrarySeries(db, 'user')).toEqual([]);
     const count = db
       .prepare(
         'SELECT COUNT(*) as count FROM collection_items WHERE username_hash = ? AND external_provider = ? AND external_item_id = ? AND list_type = ?'
@@ -342,6 +367,8 @@ describe('watching-repository', () => {
     insertItem('user', 'tt-1', ['#series'], 'library');
     insertItem('user', 'tt-1', ['#series'], 'tracking');
     insertItem('user', 'tt-2', ['#series'], 'tracking');
+    insertItem('user', 'tt-3', [], 'library');
+    insertItem('user', 'tt-3', [], 'tracking', { contentType: 'movie' });
     const db = getDatabase();
 
     const result = findTrackingItemsForLibrarySeries(db, 'user', 'user');
@@ -370,6 +397,21 @@ describe('watching-repository', () => {
     expect(result[0].canonicalItemId).toBe('imdb:tt-same');
   });
 
+  it('targets existing series by a shared alias without creating another tracker', () => {
+    insertUser('user');
+    insertUser('owner');
+    const sourceId = insertItem('owner', 'tt1234567', [], 'library', {
+      externalItemId: 'original',
+      canonicalItemId: 'omdb:original',
+    });
+    insertItem('user', 'tt1234567', [], 'tracking', { externalItemId: 'local' });
+    const db = getDatabase();
+    expect(markAllSeriesAsCompleted(db, 'user', 'owner', [sourceId])).toEqual([]);
+    expect(findTrackingItemsForLibrarySeries(db, 'user', 'owner', [sourceId])).toMatchObject([
+      { externalItemId: 'local', progressRevision: expect.any(Number) },
+    ]);
+  });
+
   it('findTrackingItemsForLibrarySeries limits progress targets to explicit source item IDs', () => {
     insertUser('user');
     const firstItemId = insertItem('user', 'tt-1', []);
@@ -388,17 +430,39 @@ describe('watching-repository', () => {
     ).toEqual(['tt-1', 'tt-3']);
   });
 
-  it('findOwnTrackingItems returns only own tracker items', () => {
+  it('findOwnTrackingItems returns only the caller’s tracked series', () => {
     insertUser('user');
     insertUser('other');
-    insertItem('user', 'tt-1', ['#series'], 'tracking');
+    const trackerId = insertItem('user', 'tt-1', ['#series'], 'tracking');
     insertItem('other', 'tt-2', ['#series'], 'tracking');
+    for (const contentType of ['movie', 'book', 'album']) {
+      insertItem('user', contentType, [], 'tracking', { contentType });
+    }
     const db = getDatabase();
 
     const result = findOwnTrackingItems(db, 'user');
 
     expect(result).toHaveLength(1);
+    expect(result[0].itemId).toBe(trackerId);
+    expect(result[0].progressRevision).toEqual(expect.any(Number));
     expect(result[0].IMDbId).toBe('tt-1');
+  });
+
+  it('limits deletion and alias cleanup to the requested media type', () => {
+    insertUser('user');
+    const db = getDatabase();
+    for (const contentType of ['series', 'movie', 'book', 'album']) {
+      insertItem('user', contentType, [], 'tracking', { contentType });
+    }
+    expect(deleteAllTrackingItems(db, 'user', 'series')).toBe(1);
+    const retained = ['album', 'book', 'movie'];
+    expect(db.prepare('SELECT content_type FROM collection_items ORDER BY content_type').pluck().all()).toEqual(
+      retained
+    );
+    expect(
+      db.prepare('SELECT external_item_id FROM external_item_identities ORDER BY external_item_id').pluck().all()
+    ).toEqual(retained);
+    expect(deleteAllTrackingItems(db, 'user')).toBe(3);
   });
 
   it('deleteAllTrackingItems removes all current user tracker items', () => {

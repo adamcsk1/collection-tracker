@@ -69,7 +69,7 @@ describe('mark-all-music-uncompleted-api', () => {
     ]);
   });
 
-  it('uncompletes albums from a readable all shared music list', async () => {
+  it('undoes completion for shared albums before yielding after authorization', async () => {
     insertUser();
     insertUser('owner');
     insertAlbumItem('shared-album', 'music', 'owner');
@@ -95,12 +95,13 @@ describe('mark-all-music-uncompleted-api', () => {
     const { register } = await import('./mark-all-music-uncompleted-api');
     register(app);
 
-    await handlerPromise();
-
+    const pending = handlerPromise();
+    const rows = getDatabase()
+      .prepare('SELECT item_id, completed_at FROM collection_item_tracker_state ORDER BY item_id')
+      .all();
+    await pending;
     expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
-    expect(
-      getDatabase().prepare('SELECT item_id, completed_at FROM collection_item_tracker_state ORDER BY item_id').all()
-    ).toEqual([
+    expect(rows).toEqual([
       { item_id: sharedTrackerId, completed_at: null },
       { item_id: ownTrackerId, completed_at: expect.any(String) },
     ]);
@@ -165,19 +166,19 @@ describe('mark-all-music-uncompleted-api', () => {
     ).toEqual({ completed_at: expect.any(String) });
   });
 
-  it('returns 404 when the shared music owner is missing', async () => {
+  it.each([
+    ['missing-owner-code', 404],
+    [['other', 'other'], 400],
+  ] as const)('rejects invalid music owner %j', async (ownerShareCode, status) => {
     insertUser();
     const response = mockResponse();
-    const { app, handlerPromise } = buildApp(
-      { usernameHash: 'user', query: { ownerShareCode: 'missing-owner-code' } },
-      response
-    );
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user', query: { ownerShareCode } }, response);
     const { register } = await import('./mark-all-music-uncompleted-api');
     register(app);
 
     await handlerPromise();
 
-    expect(response.code).toHaveBeenCalledWith(404);
+    expect(response.code).toHaveBeenCalledWith(status);
     expect(response.send).toHaveBeenCalledWith();
   });
 });

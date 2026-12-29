@@ -1,7 +1,7 @@
 import { MAX_SERIES_EPISODES, MAX_SERIES_SEASONS } from '@shared/constants/tracking-const';
 import { TrackingSeasonMetadataModel } from '@shared/models/api-model';
 import { ExternalMetadataItemModel, ExternalMetadataSearchResponseModel } from '@shared/models/external-metadata-model';
-import { ExternalMetadataSeasonProvider } from '@node/models/external-metadata-runtime-model';
+import { ExternalMetadataSeasonProvider, SeriesSeasonMetadata } from '@node/models/external-metadata-runtime-model';
 import { describeMetadataError } from '@node/utils/metadata-error-util';
 import { debugLog, errorLog } from '../core/logger';
 import { DEFAULT_OMDB_API_URL, OMDB_REQUEST_TIMEOUT_MS } from './omdb-const';
@@ -50,14 +50,15 @@ export class OmdbExternalMetadataProvider implements ExternalMetadataSeasonProvi
     return this.getItem(imdbId);
   }
 
-  public async getSeriesSeasons(providerItemId: string): Promise<TrackingSeasonMetadataModel[]> {
+  public async getSeriesSeasons(providerItemId: string): Promise<SeriesSeasonMetadata> {
     try {
       const seriesInfo = await this.fetchJson<OmdbSeriesInfoResponse>({ i: providerItemId, type: 'series' });
-      if (isOmdbErrorResponse(seriesInfo)) return [];
+      if (isOmdbErrorResponse(seriesInfo)) return { seasons: [] };
       const totalSeasons = this.parsePositiveInteger(seriesInfo?.totalSeasons);
-      if (!totalSeasons) return [];
+      if (!totalSeasons) return { seasons: [] };
 
       const seasons: TrackingSeasonMetadataModel[] = [];
+      let truncated = false;
       for (let season = 1; season <= Math.min(totalSeasons, MAX_SERIES_SEASONS); season++) {
         try {
           const seasonInfo = await this.fetchJson<OmdbSeasonResponse>({ i: providerItemId, Season: `${season}` });
@@ -65,21 +66,22 @@ export class OmdbExternalMetadataProvider implements ExternalMetadataSeasonProvi
           const seasonEpisodes = Array.isArray(seasonInfo?.Episodes) ? seasonInfo.Episodes : [];
           const episodes = seasonEpisodes.length;
           if (episodes >= 1) {
+            if (episodes > MAX_SERIES_EPISODES) truncated = true;
             const titles = seasonEpisodes
               .slice(0, MAX_SERIES_EPISODES)
               .map((episode) => (typeof episode.Title === 'string' ? episode.Title : ''));
             seasons.push({ season, episodes: Math.min(episodes, MAX_SERIES_EPISODES), titles });
           }
         } catch (error) {
-          // External season data is best-effort; keep any other successful seasons.
+          // Initialization can use partial data, but it must never replace saved seasons.
           await errorLog(`omdb season fetch season=${season} error=${describeMetadataError(error)}`);
         }
       }
 
-      return seasons;
+      return truncated || seasons.length !== totalSeasons ? { seasons, partial: true } : { seasons };
     } catch (error) {
       await errorLog(`omdb series info fetch error=${describeMetadataError(error)}`);
-      return [];
+      return { seasons: [] };
     }
   }
 

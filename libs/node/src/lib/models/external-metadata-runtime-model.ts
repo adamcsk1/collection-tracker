@@ -10,6 +10,11 @@ export interface ExternalMetadataProvider {
   getItemByImdbId?(imdbId: string): Promise<ExternalMetadataItemModel | null>;
 }
 
+export interface SeriesSeasonMetadata {
+  seasons: TrackingSeasonMetadataModel[];
+  partial?: boolean;
+}
+
 export interface ExternalMetadataSeasonProvider extends ExternalMetadataProvider {
-  getSeriesSeasons(providerItemId: string): Promise<TrackingSeasonMetadataModel[]>;
+  getSeriesSeasons(providerItemId: string): Promise<SeriesSeasonMetadata>;
 }

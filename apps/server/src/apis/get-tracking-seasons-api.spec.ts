@@ -1,5 +1,6 @@
 import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
+import { trackerHash } from '../../test/mocks/tracker-hash-mock';
 import { getDatabase } from '../core/database/database';
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { insertShare } from '../../test/mocks/share-mock';
@@ -55,7 +56,10 @@ describe('get-tracking-seasons-api', () => {
     register(app);
 
     await handlerPromise();
-    expect(response.send).toHaveBeenCalledWith({ seasons: [{ season: 1, episodes: 10, titles: [] }] });
+    expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: trackerHash() }),
+      seasons: [{ season: 1, episodes: 10, titles: [] }],
+    });
   });
 
   it('returns shared owner season metadata with exact read permission', async () => {
@@ -87,7 +91,10 @@ describe('get-tracking-seasons-api', () => {
     register(app);
 
     await handlerPromise();
-    expect(response.send).toHaveBeenCalledWith({ seasons: [{ season: 2, episodes: 6, titles: [] }] });
+    expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: trackerHash('tt-series', 'owner') }),
+      seasons: [{ season: 2, episodes: 6, titles: [] }],
+    });
   });
 
   it('rejects shared owner season metadata without exact read permission', async () => {
@@ -157,6 +164,7 @@ describe('get-tracking-seasons-api', () => {
 
     await handlerPromise();
     expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: trackerHash() }),
       seasons: [{ season: 1, episodes: 2, titles: ['Pilot', 'Episode 2'] }],
     });
   });
@@ -187,6 +195,9 @@ describe('get-tracking-seasons-api', () => {
     register(app);
 
     await handlerPromise();
-    expect(response.send).toHaveBeenCalledWith({ seasons: [{ season: 1, episodes: 10, titles: [] }] });
+    expect(response.send).toHaveBeenCalledWith({
+      item: expect.objectContaining({ hash: expect.any(String) }),
+      seasons: [{ season: 1, episodes: 10, titles: [] }],
+    });
   });
 });

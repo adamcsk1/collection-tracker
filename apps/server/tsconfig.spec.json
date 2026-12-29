@@ -4,5 +4,5 @@
     "types": ["vitest/globals", "vitest", "node"],
     "rootDir": "../.."
   },
-  "include": ["src/**/*.spec.ts", "src/**/*.test.ts", "../../vitest.setup.ts", "test/test-setup.ts"]
+  "include": ["src/**/*.spec.ts", "src/**/*.test.ts", "../../vitest.setup.ts", "test/test-setup.ts", "test/*.spec.ts"]
 }

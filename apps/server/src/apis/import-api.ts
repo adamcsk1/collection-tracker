@@ -1,11 +1,8 @@
 import { EXPORT_TYPE, EXPORT_VERSION } from '@shared/constants/export-import-const';
 import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
-import { MAX_SERIES_EPISODES, MAX_SERIES_SEASONS } from '@shared/constants/tracking-const';
 import {
-  CollectionItemChangeApiModel,
   TrackingSeasonMetadataModel,
   TrackingCompletedEpisodeModel,
-  TagManagementApiModel,
   UserImportApiRequestModel,
   UserImportApiResponseModel,
   UserSettingsApiResponseModel,
@@ -22,9 +19,10 @@ import {
   parseCollectionFeaturePreferences,
 } from '@shared/utils/collection-feature-preferences-util';
 import { createCollectionItemTagValidation } from '@shared/utils/collection-item-tag-validation-util';
+import { isBackupOverLimit } from '../core/utils/collection-limits-util';
 import { isAllowedValue } from '@shared/utils/parse-allowed-value-util';
 import type { FastifyInstance } from 'fastify';
-import { API_PREFIX } from '@shared/constants/api-const';
+import { API_PREFIX, MAX_API_BODY_BYTES } from '@shared/constants/api-const';
 import { getDatabase } from '../core/database/database';
 import {
   deleteCollectionItemsByUser,
@@ -36,46 +34,31 @@ import {
   normalizeExternalIdentities,
 } from '../core/database/repositories/external-item-identity-repository';
 import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
-import { replaceCompletedEpisodesByExternalId } from '../core/database/repositories/series-completed-episodes-repository';
-import { deleteTagManagement, upsertTagManagement } from '../core/database/repositories/tag-management-repository';
+import {
+  episodesExistInSeasons,
+  replaceCompletedEpisodesByExternalId,
+} from '../core/database/repositories/series-completed-episodes-repository';
+import { replaceTagManagement } from '../core/database/repositories/tag-management-repository';
 import { deleteUserSettings, upsertUserSettings } from '../core/database/repositories/user-repository';
 import { findUserByShareCode } from '../core/database/repositories/user-repository';
-import { canAccessShare } from '../core/database/repositories/share-repository';
+import {
+  canAccessShare,
+  findSelectedItemShares,
+  restoreSelectedItemShares,
+} from '../core/database/repositories/share-repository';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
 import { getItemHash, normalizeItem } from '../core/utils/collection-item-util';
 import { parseListType } from '../core/utils/query-parse-util';
 import { isValidShareScope } from '@shared/utils/share-grant-util';
-import { normalizeTrackingSeasons } from '../core/utils/tracking-seasons-api-util';
+import { isTagManagementList } from '../core/utils/tag-management-api-util';
+import { normalizeCompletedEpisodes, normalizeTrackingSeasons } from '../core/utils/tracking-seasons-api-util';
 import {
-  MAX_FULL_IMPORT_ACTORS_LENGTH,
-  MAX_FULL_IMPORT_CANONICAL_ITEM_ID_LENGTH,
-  MAX_FULL_IMPORT_COLLECTION_ITEMS,
-  MAX_FULL_IMPORT_COLOR_LENGTH,
-  MAX_FULL_IMPORT_COMPLETED_EPISODES,
-  MAX_FULL_IMPORT_EPISODE_TITLE_LENGTH,
-  MAX_FULL_IMPORT_EPISODE_TITLES,
   MAX_FULL_IMPORT_EXTERNAL_IDENTITY_ID_LENGTH,
-  MAX_FULL_IMPORT_EXTERNAL_IDENTITY_SOURCE_LENGTH,
-  MAX_FULL_IMPORT_GENRE_LENGTH,
-  MAX_FULL_IMPORT_HASH_LENGTH,
-  MAX_FULL_IMPORT_IMAGE_LENGTH,
-  MAX_FULL_IMPORT_ITEM_EXTERNAL_IDENTITIES,
-  MAX_FULL_IMPORT_ITEM_GENRES,
-  MAX_FULL_IMPORT_ITEM_TAGS,
-  MAX_FULL_IMPORT_PLOT_LENGTH,
-  MAX_FULL_IMPORT_RATING_LENGTH,
-  MAX_FULL_IMPORT_SHARE_CODE_LENGTH,
-  MAX_FULL_IMPORT_TAG_LENGTH,
-  MAX_FULL_IMPORT_TAG_CONFIGS,
-  MAX_FULL_IMPORT_TITLE_LENGTH,
-  MAX_FULL_IMPORT_TRACKING_KEY_LENGTH,
-  MAX_FULL_IMPORT_TRACKING_ENTRIES,
-  MAX_FULL_IMPORT_TRACKING_SEASONS,
-  MAX_FULL_IMPORT_WATCHED_AT_LENGTH,
-  MAX_FULL_IMPORT_YEAR_LENGTH,
-} from './import-api-const';
+  MAX_FULL_IMPORT_EXTERNAL_IDENTITIES,
+} from '../core/utils/collection-limits-const';
 import { ImportedCollectionItemApiModel, ImportedUserRequestModel } from './import-api-model';
+import { buildUserExport, getTrackingDataKey } from './user-export-util';
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -136,19 +119,6 @@ const isCollectionListDisplayPreferences = (value: unknown): value is Collection
       value['preferredRating'] as CollectionListDisplayPreferencesModel['preferredRating']
     ) &&
     typeof value['imdbRatingFallback'] === 'boolean'
-  );
-};
-
-const isTagManagement = (value: unknown): value is TagManagementApiModel => {
-  if (!isPlainObject(value)) return false;
-  return (
-    typeof value['tag'] === 'string' &&
-    (typeof value['color'] === 'string' || value['color'] === null) &&
-    typeof value['useForImageBorder'] === 'boolean' &&
-    typeof value['useForTextColor'] === 'boolean' &&
-    typeof value['useForImageBadge'] === 'boolean' &&
-    typeof value['weight'] === 'number' &&
-    Number.isFinite(value['weight'])
   );
 };
 
@@ -299,12 +269,9 @@ const isUserImport = (value: unknown): value is ImportedUserRequestModel => {
   if (!Array.isArray(value['collectionItems']) || !value['collectionItems'].every(isCollectionItem)) {
     return false;
   }
-  if (!Array.isArray(value['tagManagement']) || !value['tagManagement'].every(isTagManagement)) return false;
+  if (!isTagManagementList(value['tagManagement'])) return false;
   const trackingData = value['trackingData'];
   if (!isPlainObject(trackingData)) return false;
-
-  const tagManagementTags = value['tagManagement'].map((config) => config.tag);
-  if (new Set(tagManagementTags).size !== tagManagementTags.length) return false;
 
   return Object.values(trackingData).every(
     (entry) =>
@@ -315,103 +282,6 @@ const isUserImport = (value: unknown): value is ImportedUserRequestModel => {
       entry['completedEpisodes'].every(isCompletedEpisode)
   );
 };
-
-const isUserImportOverLimit = (importData: ImportedUserRequestModel): boolean => {
-  if (
-    importData.collectionItems.length > MAX_FULL_IMPORT_COLLECTION_ITEMS ||
-    importData.tagManagement.length > MAX_FULL_IMPORT_TAG_CONFIGS ||
-    Object.keys(importData.trackingData ?? {}).length > MAX_FULL_IMPORT_TRACKING_ENTRIES
-  ) {
-    return true;
-  }
-
-  const importSettings = importData.userSettings;
-  if (
-    (importSettings.defaultCollectionOwners ?? []).some(
-      (ownerDefault) => ownerDefault.ownerUserShareCode.length > MAX_FULL_IMPORT_SHARE_CODE_LENGTH
-    ) ||
-    importData.tagManagement.some(
-      (config) =>
-        config.tag.length > MAX_FULL_IMPORT_TAG_LENGTH || (config.color?.length ?? 0) > MAX_FULL_IMPORT_COLOR_LENGTH
-    )
-  ) {
-    return true;
-  }
-
-  for (const item of importData.collectionItems) {
-    if (
-      item.genre.length > MAX_FULL_IMPORT_ITEM_GENRES ||
-      item.tags.length > MAX_FULL_IMPORT_ITEM_TAGS ||
-      (item.externalIds?.length ?? 0) > MAX_FULL_IMPORT_ITEM_EXTERNAL_IDENTITIES ||
-      item.image.length > MAX_FULL_IMPORT_IMAGE_LENGTH ||
-      item.title.length > MAX_FULL_IMPORT_TITLE_LENGTH ||
-      item.genre.some((genre) => genre.length > MAX_FULL_IMPORT_GENRE_LENGTH) ||
-      (item.IMDbId?.length ?? 0) > MAX_FULL_IMPORT_EXTERNAL_IDENTITY_ID_LENGTH ||
-      item.externalProvider.length > MAX_FULL_IMPORT_EXTERNAL_IDENTITY_SOURCE_LENGTH ||
-      item.externalItemId.length > MAX_FULL_IMPORT_EXTERNAL_IDENTITY_ID_LENGTH ||
-      (item.externalIds ?? []).some(
-        (identity) =>
-          identity.source.length > MAX_FULL_IMPORT_EXTERNAL_IDENTITY_SOURCE_LENGTH ||
-          identity.id.length > MAX_FULL_IMPORT_EXTERNAL_IDENTITY_ID_LENGTH
-      ) ||
-      (item.canonicalItemId?.length ?? 0) > MAX_FULL_IMPORT_CANONICAL_ITEM_ID_LENGTH ||
-      item.tags.some((tag) => tag.length > MAX_FULL_IMPORT_TAG_LENGTH) ||
-      (item.year?.length ?? 0) > MAX_FULL_IMPORT_YEAR_LENGTH ||
-      item.rate.length > MAX_FULL_IMPORT_RATING_LENGTH ||
-      item.rottenTomatoesRate.length > MAX_FULL_IMPORT_RATING_LENGTH ||
-      item.metacriticRate.length > MAX_FULL_IMPORT_RATING_LENGTH ||
-      item.actors.length > MAX_FULL_IMPORT_ACTORS_LENGTH ||
-      item.plot.length > MAX_FULL_IMPORT_PLOT_LENGTH ||
-      (item.watchedAt?.length ?? 0) > MAX_FULL_IMPORT_WATCHED_AT_LENGTH ||
-      (item.titleLower?.length ?? 0) > MAX_FULL_IMPORT_TITLE_LENGTH ||
-      (item.hash?.length ?? 0) > MAX_FULL_IMPORT_HASH_LENGTH ||
-      (item.ownerShareCode?.length ?? 0) > MAX_FULL_IMPORT_SHARE_CODE_LENGTH
-    ) {
-      return true;
-    }
-  }
-
-  for (const [trackingKey, trackingData] of Object.entries(importData.trackingData ?? {})) {
-    if (
-      trackingKey.length > MAX_FULL_IMPORT_TRACKING_KEY_LENGTH ||
-      trackingData.seasons.length > MAX_FULL_IMPORT_TRACKING_SEASONS ||
-      trackingData.completedEpisodes.length > MAX_FULL_IMPORT_COMPLETED_EPISODES ||
-      trackingData.seasons.some(
-        (season) =>
-          (season.titles?.length ?? 0) > MAX_FULL_IMPORT_EPISODE_TITLES ||
-          (season.titles ?? []).some((title) => title.length > MAX_FULL_IMPORT_EPISODE_TITLE_LENGTH)
-      )
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-};
-
-const toCollectionItemChange = (item: ImportedCollectionItemApiModel): CollectionItemChangeApiModel => ({
-  image: item.image,
-  title: item.title,
-  genre: item.genre,
-  IMDbId: item.IMDbId,
-  externalProvider: item.externalProvider,
-  externalItemId: item.externalItemId,
-  externalIds: item.externalIds,
-  tags: item.tags,
-  year: item.year,
-  ...(item.plannedYear === undefined ? {} : { plannedYear: item.plannedYear }),
-  rate: item.rate,
-  rottenTomatoesRate: item.rottenTomatoesRate,
-  metacriticRate: item.metacriticRate,
-  userRate: item.userRate,
-  actors: item.actors,
-  plot: item.plot,
-  contentType: item.contentType,
-  favorite: item.favorite,
-});
-
-const getTrackingDataKey = (externalProvider: string, externalItemId: string): string =>
-  `${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}`;
 
 const parseTrackingDataKey = (trackingDataKey: string): { externalProvider: string; externalItemId: string } | null => {
   const separatorIndex = trackingDataKey.indexOf('/');
@@ -426,65 +296,19 @@ const parseTrackingDataKey = (trackingDataKey: string): { externalProvider: stri
   }
 };
 
-const normalizeCompletedEpisodes = (
-  completedEpisodes: TrackingCompletedEpisodeModel[]
-): TrackingCompletedEpisodeModel[] | null => {
-  const seenEpisodes = new Set<string>();
-  const normalizedEpisodes: TrackingCompletedEpisodeModel[] = [];
-
-  for (const watchedEpisode of completedEpisodes) {
-    const season = Number(watchedEpisode.season);
-    const episode = Number(watchedEpisode.episode);
-    if (
-      !Number.isInteger(season) ||
-      season < 1 ||
-      season > MAX_SERIES_SEASONS ||
-      !Number.isInteger(episode) ||
-      episode < 1 ||
-      episode > MAX_SERIES_EPISODES
-    ) {
-      return null;
-    }
-
-    const key = `${season}-${episode}`;
-    if (seenEpisodes.has(key)) return null;
-    seenEpisodes.add(key);
-    normalizedEpisodes.push({ season, episode });
-  }
-
-  return normalizedEpisodes.sort((firstEpisode, secondEpisode) => {
-    if (firstEpisode.season !== secondEpisode.season) return firstEpisode.season - secondEpisode.season;
-    return firstEpisode.episode - secondEpisode.episode;
-  });
-};
-
-const completedEpisodesExistInSeasons = (
-  completedEpisodes: TrackingCompletedEpisodeModel[],
-  seasons: TrackingSeasonMetadataModel[]
-): boolean => {
-  const availableEpisodes = new Set<string>();
-  for (const season of seasons) {
-    for (let episode = 1; episode <= season.episodes; episode++) {
-      availableEpisodes.add(`${season.season}-${episode}`);
-    }
-  }
-
-  return completedEpisodes.every((episode) => availableEpisodes.has(`${episode.season}-${episode.episode}`));
-};
-
 const normalizeTrackingImportData = (
   importData: ImportedUserRequestModel,
   trackingDataKeys: Set<string>
 ): UserImportApiRequestModel['trackingData'] | null => {
   const normalizedTrackingData: UserImportApiRequestModel['trackingData'] = {};
 
-  const sourceTrackingData = importData.trackingData ?? {};
+  const sourceTrackingData = importData.trackingData;
   for (const [trackingDataKey, trackingData] of Object.entries(sourceTrackingData)) {
     if (!trackingDataKeys.has(trackingDataKey) || !parseTrackingDataKey(trackingDataKey)) return null;
 
     const seasons = normalizeTrackingSeasons({ seasons: trackingData.seasons });
     const completedEpisodes = normalizeCompletedEpisodes(trackingData.completedEpisodes);
-    if (!seasons || !completedEpisodes || !completedEpisodesExistInSeasons(completedEpisodes, seasons)) return null;
+    if (!seasons || !completedEpisodes || !episodesExistInSeasons(completedEpisodes, seasons)) return null;
 
     normalizedTrackingData[trackingDataKey] = { seasons, completedEpisodes };
   }
@@ -499,7 +323,7 @@ export const register = (app: FastifyInstance): void => {
     withErrorHandler((request, response) => {
       const body = request.body as unknown;
       if (!isUserImport(body)) return response.code(400).send();
-      if (isUserImportOverLimit(body)) return response.code(413).send();
+      if (isBackupOverLimit(body)) return response.code(413).send();
       const importData = body;
       const normalizedFeaturePreferences = parseCollectionFeaturePreferences(
         importData.userSettings.collectionFeaturePreferences
@@ -511,18 +335,12 @@ export const register = (app: FastifyInstance): void => {
           }
         : importData.userSettings;
 
-      const normalizedItems = importData.collectionItems.map((item) => {
-        const normalizedItem = normalizeItem(toCollectionItemChange(item));
-        const listType = parseListType(item.listType);
-        return {
-          item: normalizedItem,
-          listType,
-          watchedAt: item.watchedAt,
-          canonicalItemId: item.canonicalItemId,
-          progressCurrent: item.progressCurrent ?? null,
-          progressTotal: item.progressTotal ?? null,
-        };
-      });
+      const normalizedItems = importData.collectionItems.map((item) => ({
+        item: normalizeItem(item),
+        listType: parseListType(item.listType),
+        watchedAt: item.watchedAt,
+        canonicalItemId: item.canonicalItemId,
+      }));
       if (
         normalizedItems.some(
           (entry) =>
@@ -557,7 +375,8 @@ export const register = (app: FastifyInstance): void => {
       });
       const uniqueItems = new Set<string>();
       const uniqueCanonicalItems = new Set<string>();
-      const uniqueExternalIdentities = new Set<string>();
+      const canonicalByIdentity = new Map<string, string>();
+      const identityTotals = new Map<string, { count: number; bytes: number }>();
       const trackingDataKeys = new Set<string>();
       for (const entry of normalizedItems) {
         const key = `${entry.item!.externalProvider}\u0000${entry.item!.externalItemId}\u0000${entry.listType}`;
@@ -569,27 +388,39 @@ export const register = (app: FastifyInstance): void => {
           entry.item!.externalIds
         );
         if (identities.length === 0) return response.code(400).send();
-        for (const identity of identities) {
-          const identityKey = `${identity.source}\u0000${identity.id}\u0000${entry.listType}`;
-          if (uniqueExternalIdentities.has(identityKey)) return response.code(400).send();
-          uniqueExternalIdentities.add(identityKey);
-        }
-        const inferredCanonicalItemId = inferCanonicalItemId(identities);
-        const allowedCanonicalItemIds = new Set([
-          inferredCanonicalItemId,
-          ...identities.map((identity) => `${identity.source}:${identity.id}`),
-        ]);
-        if (entry.canonicalItemId !== undefined && !allowedCanonicalItemIds.has(entry.canonicalItemId)) {
+        const canonicalItemId = inferCanonicalItemId(identities, entry.canonicalItemId);
+        if (entry.canonicalItemId !== undefined && entry.canonicalItemId !== canonicalItemId) {
           return response.code(400).send();
         }
-        const canonicalItemId = entry.canonicalItemId ?? inferredCanonicalItemId;
+        const totals = identityTotals.get(canonicalItemId) ?? { count: 0, bytes: 0 };
+        for (const identity of identities) {
+          const identityKey = `${identity.source}:${identity.id}`;
+          const existing = canonicalByIdentity.get(identityKey);
+          if (existing && existing !== canonicalItemId) return response.code(400).send();
+          if (existing) continue;
+          if (identity.id.length > MAX_FULL_IMPORT_EXTERNAL_IDENTITY_ID_LENGTH) return response.code(413).send();
+          totals.count++;
+          totals.bytes += Buffer.byteLength(JSON.stringify(identity)) + 1;
+          canonicalByIdentity.set(identityKey, canonicalItemId);
+        }
+        identityTotals.set(canonicalItemId, totals);
         entry.canonicalItemId = canonicalItemId;
         const canonicalKey = `${canonicalItemId}\u0000${entry.listType}`;
         if (uniqueCanonicalItems.has(canonicalKey)) return response.code(400).send();
         uniqueCanonicalItems.add(canonicalKey);
-        if (entry.listType === 'tracking') {
+        if (entry.listType === 'tracking' && entry.item!.contentType === 'series') {
           trackingDataKeys.add(getTrackingDataKey(entry.item!.externalProvider, entry.item!.externalItemId));
         }
+      }
+      // Reject large expansions before materializing the same alias set on every list copy.
+      let exportCount = 0;
+      let aliasBytes = 0;
+      for (const entry of normalizedItems) {
+        const totals = identityTotals.get(entry.canonicalItemId!)!;
+        exportCount += totals.count;
+        aliasBytes += totals.bytes;
+        if (exportCount > MAX_FULL_IMPORT_EXTERNAL_IDENTITIES || aliasBytes > MAX_API_BODY_BYTES)
+          return response.code(413).send();
       }
       const normalizedTrackingData = normalizeTrackingImportData(importData, trackingDataKeys);
       if (!normalizedTrackingData) return response.code(400).send();
@@ -597,28 +428,26 @@ export const register = (app: FastifyInstance): void => {
       let importedTrackingSeasons = 0;
       let importedTrackingCompletedEpisodes = 0;
 
-      db.transaction(() => {
+      const oversizedBackup = new Error('Normalized backup exceeds the export limit');
+      const invalidBackup = new Error('Normalized backup cannot be restored');
+      const replaceData = db.transaction(() => {
+        const selectedShares = findSelectedItemShares(db, usernameHash);
         deleteUserSettings(db, usernameHash);
-        deleteTagManagement(db, usernameHash);
         deleteCollectionItemsByUser(db, usernameHash);
 
         upsertUserSettings(db, usernameHash, userSettings);
-        upsertTagManagement(db, usernameHash, importData.tagManagement);
+        replaceTagManagement(db, usernameHash, importData.tagManagement);
 
-        for (const entry of normalizedItems) {
+        // Backups list newest items first. Insert oldest first so new timestamps and IDs keep that order.
+        for (const entry of normalizedItems.reverse()) {
           const item = entry.item!;
-          insertCollectionItem(
-            db,
-            usernameHash,
-            getItemHash(item),
-            item,
-            entry.listType,
-            entry.watchedAt,
-            entry.canonicalItemId,
-            entry.progressCurrent,
-            entry.progressTotal
-          );
+          insertCollectionItem(db, usernameHash, getItemHash(item), item, entry.listType, {
+            watchedAt: entry.watchedAt,
+            canonicalItemId: entry.canonicalItemId,
+          });
         }
+
+        restoreSelectedItemShares(db, usernameHash, selectedShares);
 
         for (const [trackingDataKey, trackingData] of Object.entries(normalizedTrackingData)) {
           const externalIdentity = parseTrackingDataKey(trackingDataKey)!;
@@ -649,7 +478,18 @@ export const register = (app: FastifyInstance): void => {
             externalIdentity.externalItemId
           );
         }
-      })();
+        // Check the actual envelope, including generated fields, before SQLite commits the replacement.
+        const backup = buildUserExport(db, usernameHash);
+        if (backup === 413) throw oversizedBackup;
+        if (backup === 409) throw invalidBackup;
+      });
+      try {
+        replaceData();
+      } catch (error) {
+        if (error === oversizedBackup) return response.code(413).send();
+        if (error === invalidBackup) return response.code(400).send();
+        throw error;
+      }
 
       const result: UserImportApiResponseModel = {
         importedCollectionItems: body.collectionItems.length,

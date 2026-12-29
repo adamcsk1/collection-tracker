@@ -32,11 +32,15 @@ const handle = async (providerItemId: string) => {
 describe('get-seasons-api', () => {
   afterEach(() => vi.clearAllMocks());
 
-  it('returns season metadata', async () => {
-    getSeriesSeasons.mockResolvedValue([{ season: 1, episodes: 2 }]);
-    const { send } = await handle('tt0133093');
+  it.each([{}, { partial: true }])(
+    'returns season metadata with the provider completeness status %j',
+    async (status) => {
+      const data = { seasons: [{ season: 1, episodes: 2 }], ...status };
+      getSeriesSeasons.mockResolvedValue(data);
+      const { send } = await handle('tt0133093');
 
-    expect(getSeriesSeasons).toHaveBeenCalledWith('tt0133093');
-    expect(send).toHaveBeenCalledWith({ data: { seasons: [{ season: 1, episodes: 2 }] } });
-  });
+      expect(getSeriesSeasons).toHaveBeenCalledWith('tt0133093');
+      expect(send).toHaveBeenCalledWith({ data });
+    }
+  );
 });

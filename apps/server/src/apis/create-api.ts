@@ -6,14 +6,14 @@ import { getDatabase } from '../core/database/database';
 import {
   findCollectionItemByCanonicalItemId,
   findCollectionItemByExternalId,
+  hasConflictingCanonicalItems,
   insertCollectionItem,
 } from '../core/database/repositories/collection';
 import { resolveCanonicalItemIds } from '../core/database/repositories/external-item-identity-repository';
-import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
 import { canAccessShare, selectCreatedCollectionItem } from '../core/database/repositories/share-repository';
-import { findUserByShareCode } from '../core/database/repositories/user-repository';
+import { resolveCollectionOwner } from '../core/utils/collection-item-share-target-util';
 import { jwtGuard } from '../core/jwt';
-import { tryFetchSeriesSeasonMetadata } from '../core/external-metadata/series-season-metadata';
+import { initializeCreatedTrackingSeries } from '../core/utils/tracking-series-target-util';
 import { withErrorHandler } from '../core/utils/api-error-handler';
 import { getItemHash, normalizeItem } from '../core/utils/collection-item-util';
 import { parseListType } from '../core/utils/query-parse-util';
@@ -28,8 +28,8 @@ export const register = (app: FastifyInstance): void => {
       }
       const body = request.body as CreateApiRequestModel;
       const item = normalizeItem(body);
-      const listType = parseListType(body.listType) ?? 'library';
-      if (!item) {
+      const listType = body.listType === undefined ? 'library' : parseListType(body.listType);
+      if (!item || !listType) {
         return response.code(400).send();
       }
 
@@ -42,13 +42,8 @@ export const register = (app: FastifyInstance): void => {
       if (tagValidationError) return response.code(400).send();
 
       const db = getDatabase();
-      const targetOwnerHash =
-        typeof body.targetOwnerShareCode === 'string'
-          ? findUserByShareCode(db, body.targetOwnerShareCode)?.username_hash
-          : request.usernameHash;
-      if (!targetOwnerHash) {
-        return response.code(404).send();
-      }
+      const targetOwnerHash = resolveCollectionOwner(db, request.usernameHash, body.targetOwnerShareCode);
+      if (typeof targetOwnerHash === 'number') return response.code(targetOwnerHash).send();
 
       if (!canAccessShare(db, request.usernameHash, targetOwnerHash, listType, item.contentType, 'create')) {
         return response.code(403).send();
@@ -66,23 +61,15 @@ export const register = (app: FastifyInstance): void => {
           .map((canonicalItemId) => findCollectionItemByCanonicalItemId(db, targetOwnerHash, canonicalItemId, listType))
           .find((collectionItem) => !!collectionItem) ??
         findCollectionItemByExternalId(db, targetOwnerHash, item.externalProvider, item.externalItemId, listType);
-      if (existingItem) {
+      if (existingItem || hasConflictingCanonicalItems(db, targetOwnerHash, canonicalItemIds)) {
         return response.code(409).send();
       }
 
       const hash = getItemHash(item);
       const createdItem = db.transaction(() => {
-        const insertedItem = insertCollectionItem(
-          db,
-          targetOwnerHash,
-          hash,
-          item,
-          listType,
-          undefined,
-          undefined,
-          item.progressCurrent,
-          item.progressTotal
-        );
+        const insertedItem = insertCollectionItem(db, targetOwnerHash, hash, item, listType, {
+          viewerUsernameHash: request.usernameHash,
+        });
         if (targetOwnerHash !== request.usernameHash) {
           const insertedRow = findCollectionItemByExternalId(
             db,
@@ -96,14 +83,12 @@ export const register = (app: FastifyInstance): void => {
         return insertedItem;
       })();
 
-      if (listType === 'tracking' && item.contentType === 'series') {
-        const seasons = await tryFetchSeriesSeasonMetadata(item.externalProvider, item.externalItemId);
-        if (seasons.length) {
-          replaceTrackingSeasonsByExternalId(db, targetOwnerHash, item.externalProvider, item.externalItemId, seasons);
-        }
-      }
-
-      const result: CreateApiResponseModel = { item: createdItem };
+      const result: CreateApiResponseModel = {
+        item:
+          listType === 'tracking' && item.contentType === 'series'
+            ? await initializeCreatedTrackingSeries(db, request.usernameHash, targetOwnerHash, createdItem)
+            : createdItem,
+      };
       response.send(result);
     })
   );

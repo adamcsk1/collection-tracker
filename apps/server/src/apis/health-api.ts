@@ -1,4 +1,4 @@
-import { API_PREFIX } from '@shared/constants/api-const';
+import { API_PREFIX, WRITE_CONTRACT_HEADER, WRITE_CONTRACT_VERSION } from '@shared/constants/api-const';
 import type { FastifyInstance } from 'fastify';
 import { getHealth } from '@server/core/health/health';
 import { HEALTH_RATE_LIMIT_GROUP_ID } from '../core/constants/rate-limit-const';
@@ -12,7 +12,9 @@ export const register = (app: FastifyInstance): void => {
       preHandler: getGroupedRateLimitHook(app, HEALTH_RATE_LIMIT_GROUP_ID, rateLimit),
       config: { rateLimit: { max: rateLimit, timeWindow: '1 minute', groupId: HEALTH_RATE_LIMIT_GROUP_ID } },
     },
-    async (_request, response) => {
+    async (request, response) => {
+      response.header(WRITE_CONTRACT_HEADER, WRITE_CONTRACT_VERSION);
+      if (request.method === 'HEAD') return response.send();
       const { status } = await getHealth();
       response.send({ status });
     }

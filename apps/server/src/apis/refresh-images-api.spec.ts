@@ -54,6 +54,19 @@ describe('refresh-images-api', () => {
     delete process.env.OMDB_API_KEY;
   });
 
+  it('rejects repeated owner codes before starting an image refresh', async () => {
+    insertUser();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', query: { ownerShareCode: ['other', 'other'] } },
+      response
+    );
+    const { register } = await import('./refresh-images-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+  });
+
   it('returns zero counts for an empty collection', async () => {
     insertUser();
 
@@ -121,6 +134,105 @@ describe('refresh-images-api', () => {
       image: string;
     };
     expect(row.image).toBe('https://images.example/new-poster.jpg');
+  });
+
+  it('checks each original image once when a new item shifts the next batch', async () => {
+    insertUser();
+    const images = Array.from({ length: 51 }, (_, index) => `https://images.test/${index}.jpg`);
+    images.forEach((image, index) => insertItem(`tt${index}`, image));
+    const checked: string[] = [];
+    vi.doMock('../core/image/image-proxy', () => ({
+      fetchAndCacheImage: async (image: string) => {
+        if (!checked.length) insertItem('tt999', 'new.jpg');
+        checked.push(image);
+        return true;
+      },
+    }));
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    const { register } = await import('./refresh-images-api');
+    register(app);
+    await handlerPromise();
+
+    expect(response.send).toHaveBeenCalledWith({ count: 51, checked: 51, fixed: 0, errors: 0 });
+    expect(checked.sort()).toEqual(images.sort());
+  });
+
+  it('does not overwrite book progress saved while a replacement poster is loading', async () => {
+    insertUser();
+    insertBookItem('OL123W', 'old.jpg');
+    const database = getDatabase();
+    database.prepare("UPDATE collection_items SET list_type = 'tracking'").run();
+    database
+      .prepare(
+        'INSERT INTO collection_item_tracker_state (item_id, progress_current, progress_total) SELECT id, 5, 50 FROM collection_items'
+      )
+      .run();
+    vi.doMock('../core/image/image-proxy', () => ({ fetchAndCacheImage: async () => false }));
+    vi.stubGlobal('fetch', async () => {
+      database.prepare('UPDATE collection_item_tracker_state SET progress_current = 15').run();
+      return metadataServiceResponse(
+        metadataServiceItem('OL123W', { contentType: 'book', poster: 'https://images.test/new.jpg' })
+      );
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    const { register } = await import('./refresh-images-api');
+    register(app);
+    await handlerPromise();
+
+    expect(database.prepare('SELECT progress_current FROM collection_item_tracker_state').pluck().get()).toBe(15);
+    expect(database.prepare('SELECT image, content_hash FROM collection_items').get()).toEqual({
+      image: 'old.jpg',
+      content_hash: 'hash',
+    });
+    expect(response.send).toHaveBeenCalledWith({ count: 1, checked: 1, fixed: 0, errors: 1 });
+  });
+
+  it('does not refresh an identical replacement after the original image check', async () => {
+    insertUser();
+    insertItem('tt-1', 'old.jpg');
+    const database = getDatabase();
+    vi.doMock('../core/image/image-proxy', () => ({
+      fetchAndCacheImage: async () => {
+        database.prepare('DELETE FROM collection_items').run();
+        insertItem('tt-1', 'old.jpg');
+        return false;
+      },
+    }));
+    vi.stubGlobal('fetch', async () => posterResponse('tt-1', 'https://images.test/new.jpg'));
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp({ usernameHash: 'user' }, response);
+    const { register } = await import('./refresh-images-api');
+    register(app);
+    await handlerPromise();
+
+    expect(database.prepare('SELECT image FROM collection_items').pluck().get()).toBe('old.jpg');
+    expect(response.send).toHaveBeenCalledWith({ count: 1, checked: 1, fixed: 0, errors: 1 });
+  });
+
+  it('does not update a shared poster after update access is revoked during the fetch', async () => {
+    insertUser();
+    insertUser('owner');
+    const database = getDatabase();
+    insertLibraryShare(database, 'owner', 'user', { canUpdate: true });
+    insertItem('tt-1', 'old.jpg', 'hash', 'owner');
+    vi.doMock('../core/image/image-proxy', () => ({ fetchAndCacheImage: async () => false }));
+    vi.stubGlobal('fetch', async () => {
+      database.prepare("UPDATE user_share_grants SET can_update = 0 WHERE content_type = 'movie'").run();
+      return posterResponse('tt-1', 'https://images.test/new.jpg');
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', query: { ownerShareCode: getUserShareCode('owner') } },
+      response
+    );
+    const { register } = await import('./refresh-images-api');
+    register(app);
+    await handlerPromise();
+
+    expect(database.prepare('SELECT image FROM collection_items').pluck().get()).toBe('old.jpg');
+    expect(response.send).toHaveBeenCalledWith({ count: 1, checked: 1, fixed: 0, errors: 1 });
   });
 
   it('increments errors when OMDb has no new poster', async () => {

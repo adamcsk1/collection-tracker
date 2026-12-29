@@ -12,7 +12,7 @@ import {
   grant,
   uniqueImdbId,
 } from '../support/share-helpers';
-import { expect, test } from '../support/test';
+import { expect, test, waitForApiResponse } from '../support/test';
 
 let page: Page;
 let collectionPage: ReturnType<typeof createCollectionPage>;
@@ -261,7 +261,7 @@ test.describe('Individual item sharing - selected create', () => {
     await collectionPage.getNewItemLibrarySelect().selectOption(owner.shareCode);
     await collectionPage.getNewItemManualTitleInput().fill(createdTitle);
     await collectionPage.getNewItemManualImdbIdInput().fill(createdId);
-    const createResponse = waitForResponse('POST', '/api/v1/collection-items');
+    const createResponse = waitForApiResponse(page, 'POST', '/api/v1/collection-items');
     await expect(collectionPage.getNewItemSaveAndCloseButton()).toBeEnabled();
     await collectionPage.getNewItemSaveAndCloseButton().click();
     const created = await createResponse;

@@ -129,6 +129,8 @@ export const hasSqlMigrations = (migrationsDir: string): boolean =>
   readdirSync(migrationsDir).some((file) => MIGRATION_PATTERN.test(file));
 
 export const runMigrations = async (db: Database.Database, migrationsDir: string): Promise<void> => {
+  // SQLite's built-in LOWER only handles ASCII. Match the JS casing used for filters and title_lower.
+  db.function('unicode_lower', { deterministic: true }, (value: string | null) => value?.toLowerCase() ?? null);
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id TEXT PRIMARY KEY,

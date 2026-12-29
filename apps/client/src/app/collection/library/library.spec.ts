@@ -257,7 +257,7 @@ describe('Collection library component', () => {
     fixture.componentInstance['onRandomPick']();
 
     expect(router.navigate).toHaveBeenCalledWith([], {
-      queryParams: { item: 'omdb:tt-random' },
+      queryParams: { item: 'omdb:tt-random', itemOwner: 'own-code' },
       queryParamsHandling: 'merge',
     });
   });
@@ -293,7 +293,7 @@ describe('Collection library component', () => {
     fixture.componentInstance['onRandomPick']();
 
     expect(router.navigate).toHaveBeenCalledWith(['/collection', 'tracking'], {
-      queryParams: { item: 'omdb:tt-track' },
+      queryParams: { item: 'omdb:tt-track', itemOwner: 'own-code' },
     });
   });
 });

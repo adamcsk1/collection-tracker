@@ -39,6 +39,11 @@ const insertItem = (
       contentType
     );
   const itemId = Number(result.lastInsertRowid);
+  if (listType === 'tracking') {
+    db.prepare('INSERT INTO collection_item_tracker_state (item_id, completed_at) VALUES (?, CURRENT_TIMESTAMP)').run(
+      itemId
+    );
+  }
   for (const tag of tags) {
     db.prepare('INSERT INTO collection_item_tags (item_id, tag) VALUES (?, ?)').run(itemId, tag);
   }
@@ -105,7 +110,7 @@ describe('mark-all-movies-completed-api', () => {
     expect(response.send).toHaveBeenCalledWith({ changedCount: 0 });
   });
 
-  it('copies readable shared library movies to the current user tracking', async () => {
+  it('copies readable shared movies before yielding after authorization', async () => {
     insertUser('user');
     insertUser('owner');
     insertLibraryShare(getDatabase(), 'owner', 'user', { canRead: true });
@@ -120,14 +125,14 @@ describe('mark-all-movies-completed-api', () => {
     const { register } = await import('./mark-all-movies-completed-api');
     register(app);
 
-    await handlerPromise();
-    expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
-
+    const pending = handlerPromise();
     const rows = getDatabase()
       .prepare(
         'SELECT username_hash, external_item_id, list_type FROM collection_items WHERE list_type = ? ORDER BY username_hash'
       )
       .all('tracking');
+    await pending;
+    expect(response.send).toHaveBeenCalledWith({ changedCount: 1 });
     expect(rows).toEqual([{ username_hash: 'user', external_item_id: 'tt-shared', list_type: 'tracking' }]);
   });
 
@@ -166,18 +171,21 @@ describe('mark-all-movies-completed-api', () => {
     ).toEqual([{ external_item_id: 'tt-selected' }]);
   });
 
-  it('returns 404 when the shared library owner is missing', async () => {
+  it.each([
+    ['missing-owner-code', 404],
+    [['other', 'other'], 400],
+  ] as const)('rejects invalid library owner %j', async (ownerShareCode, status) => {
     insertUser('user');
 
     const response = mockResponse();
-    const request: any = { usernameHash: 'user', query: { ownerShareCode: 'missing-owner-code' } };
+    const request = { usernameHash: 'user', query: { ownerShareCode } };
     const { app, handlerPromise } = buildApp(request, response);
 
     const { register } = await import('./mark-all-movies-completed-api');
     register(app);
 
     await handlerPromise();
-    expect(response.code).toHaveBeenCalledWith(404);
+    expect(response.code).toHaveBeenCalledWith(status);
     expect(response.send).toHaveBeenCalledWith();
   });
 

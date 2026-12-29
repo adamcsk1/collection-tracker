@@ -1,5 +1,6 @@
 import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
+import { trackerHash } from '../../test/mocks/tracker-hash-mock';
 import { API_PREFIX } from '@shared/constants/api-const';
 import { getDatabase } from '../core/database/database';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -59,6 +60,72 @@ describe('delete-tracking-completed-item-api', () => {
     vi.clearAllMocks();
   });
 
+  it('clears only the exact tracker when a conflicting alias exists', async () => {
+    insertUser('user');
+    insertCompletedItem('user', 'first');
+    insertCompletedItem('user', 'second');
+    const db = getDatabase();
+    db.prepare(
+      `INSERT INTO external_item_identities
+      (username_hash, canonical_item_id, external_provider, external_item_id)
+      VALUES ('user', 'omdb:first', 'omdb', 'second')`
+    ).run();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'second' },
+        query: { hash: trackerHash('second') },
+      },
+      response
+    );
+    const { register } = await import('./delete-tracking-completed-item-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(204);
+    expect(db.prepare('SELECT external_item_id FROM collection_items').pluck().all()).toEqual(['first']);
+  });
+
+  it('refuses source parameters on the direct completion path', async () => {
+    insertUser('user');
+    insertCompletedItem('user', 'tracked');
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tracked' },
+        query: { sourceExternalProvider: 'omdb', sourceExternalItemId: 'source', hash: trackerHash('tracked') },
+      },
+      response
+    );
+    const { register } = await import('./delete-tracking-completed-item-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(getDatabase().prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBeTruthy();
+  });
+
+  it.each([
+    [{}, 400],
+    [{ hash: 'stale' }, 409],
+  ] as const)('protects completion for %j', async (query, status) => {
+    insertUser('user');
+    insertCompletedItem('user', 'tracked');
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tracked' },
+        query,
+      },
+      response
+    );
+    (await import('./delete-tracking-completed-item-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(status);
+    expect(getDatabase().prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBeTruthy();
+  });
+
   it('deletes an existing tracking item', async () => {
     insertUser('user');
     insertCompletedItem('user', 'tt-1');
@@ -67,6 +134,7 @@ describe('delete-tracking-completed-item-api', () => {
     const request: any = {
       usernameHash: 'user',
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-1' },
+      query: { hash: trackerHash('tt-1') },
     };
     const { app, handlerPromise } = buildApp(request, response);
 
@@ -81,11 +149,15 @@ describe('delete-tracking-completed-item-api', () => {
     expect(item).toBeUndefined();
   });
 
-  it('returns 400 when external provider is unsupported', async () => {
+  it.each([
+    { externalIdentitySource: 'tmdb', externalIdentityId: '603' },
+    { externalIdentitySource: 'isbn', externalIdentityId: '9780306406156' },
+  ])('returns 400 for invalid $externalIdentitySource identity', async (params) => {
     const response = mockResponse();
     const request: any = {
       usernameHash: 'user',
-      params: { externalIdentitySource: 'tmdb', externalIdentityId: '603' },
+      params,
+      query: { hash: 'unused' },
     };
     const { app, handlerPromise } = buildApp(request, response);
 
@@ -125,6 +197,7 @@ describe('delete-tracking-completed-item-api', () => {
     const request: any = {
       usernameHash: 'user',
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-1' },
+      query: { hash: 'missing' },
     };
     const { app, handlerPromise } = buildApp(request, response);
 
@@ -143,6 +216,7 @@ describe('delete-tracking-completed-item-api', () => {
     const request: any = {
       usernameHash: 'user',
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-1' },
+      query: { hash: trackerHash('tt-1') },
     };
     const { app, handlerPromise } = buildApp(request, response);
 
@@ -159,6 +233,52 @@ describe('delete-tracking-completed-item-api', () => {
     expect(item).toBeUndefined();
   });
 
+  it('rejects a series rather than reporting its completion was cleared', async () => {
+    insertUser('user');
+    insertCompletedItem('user', 'tracked');
+    const database = getDatabase();
+    database.prepare("UPDATE collection_items SET content_type = 'series'").run();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tracked' },
+        query: { hash: trackerHash('tracked') },
+      },
+      response
+    );
+    const { register } = await import('./delete-tracking-completed-item-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(database.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBeTruthy();
+  });
+
+  it('keeps an already unfinished movie in tracking', async () => {
+    insertUser('user');
+    insertCompletedItem('user', 'tt-1');
+    const database = getDatabase();
+    database.prepare('UPDATE collection_item_tracker_state SET completed_at = NULL').run();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-1' },
+        query: { hash: trackerHash('tt-1') },
+      },
+      response
+    );
+    const { register } = await import('./delete-tracking-completed-item-api');
+    register(app);
+
+    await handlerPromise();
+
+    expect(response.code).toHaveBeenCalledWith(204);
+    expect(database.prepare('SELECT external_item_id FROM collection_items').all()).toEqual([
+      { external_item_id: 'tt-1' },
+    ]);
+  });
+
   it('clears book completion and keeps the tracking twin with progress', async () => {
     insertUser('user');
     insertCompletedItemByExternalId('user', 'openlibrary', '9780306406157', 'book');
@@ -167,6 +287,7 @@ describe('delete-tracking-completed-item-api', () => {
     const request: any = {
       usernameHash: 'user',
       params: { externalIdentitySource: 'openlibrary', externalIdentityId: '9780306406157' },
+      query: { hash: trackerHash('9780306406157', 'user', 'openlibrary') },
     };
     const { app, handlerPromise } = buildApp(request, response);
 
@@ -212,6 +333,7 @@ describe('delete-tracking-completed-item-api', () => {
         externalIdentitySource: 'musicbrainz',
         externalIdentityId: 'f509c5ff-ad54-4dde-b61e-24f750965835',
       },
+      query: { hash: trackerHash('f509c5ff-ad54-4dde-b61e-24f750965835', 'user', 'musicbrainz') },
     };
     const { app, handlerPromise } = buildApp(request, response);
 
@@ -233,14 +355,19 @@ describe('delete-tracking-completed-item-api', () => {
     ).toEqual({ completed_at: null, progress_current: 50, progress_total: 100 });
   });
 
-  it('deletes a canonical matching tracking item by stored external identity', async () => {
+  it('deletes a completed canonical match by stored external identity', async () => {
     insertUser('user');
     const db = getDatabase();
-    db.prepare(
-      `INSERT INTO collection_items
+    const movie = db
+      .prepare(
+        `INSERT INTO collection_items
         (username_hash, external_provider, external_item_id, canonical_item_id, list_type, content_type, title, title_lower, year, description, image, content_hash)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run('user', 'omdb', 'tt0133093', 'imdb:tt0133093', 'tracking', 'movie', 'Title', 'title', '', '', '', 'hash');
+      )
+      .run('user', 'omdb', 'tt0133093', 'imdb:tt0133093', 'tracking', 'movie', 'Title', 'title', '', '', '', 'hash');
+    db.prepare('INSERT INTO collection_item_tracker_state (item_id, completed_at) VALUES (?, CURRENT_TIMESTAMP)').run(
+      movie.lastInsertRowid
+    );
     db.prepare(
       `INSERT INTO external_item_identities (username_hash, canonical_item_id, external_provider, external_item_id, source_confidence)
        VALUES (?, ?, ?, ?, ?)`
@@ -249,6 +376,7 @@ describe('delete-tracking-completed-item-api', () => {
     const request: any = {
       usernameHash: 'user',
       params: { externalIdentitySource: 'imdb', externalIdentityId: 'tt0133093' },
+      query: { hash: trackerHash('tt0133093') },
     };
     const app = buildRouteApp();
 

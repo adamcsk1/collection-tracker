@@ -4,6 +4,7 @@ import { API_PREFIX } from '@shared/constants/api-const';
 import { RenameTagApiRequestModel } from '@shared/models/api-model';
 import { getDatabase } from '../core/database/database';
 import { renameTag } from '../core/database/repositories/tag-management-repository';
+import { isTagOverLimit } from '../core/utils/collection-limits-util';
 import type { FastifyInstance } from 'fastify';
 
 const parseRenameRequest = (body: unknown): RenameTagApiRequestModel | undefined => {
@@ -12,7 +13,7 @@ const parseRenameRequest = (body: unknown): RenameTagApiRequestModel | undefined
   if (typeof candidate.oldTag !== 'string' || typeof candidate.newTag !== 'string') return undefined;
   const oldTag = candidate.oldTag.trim();
   const newTag = candidate.newTag.trim();
-  if (!oldTag || !newTag || oldTag === newTag) return undefined;
+  if (!oldTag || !newTag || oldTag === newTag || isTagOverLimit(candidate.newTag)) return undefined;
   return { oldTag, newTag };
 };
 

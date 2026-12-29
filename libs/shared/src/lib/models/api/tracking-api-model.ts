@@ -31,10 +31,15 @@ export interface TrackingSeasonMetadataModel {
 
 export interface TrackingSeasonsApiResponseModel {
   seasons: TrackingSeasonMetadataModel[];
-  item?: CollectionItemApiModel;
+  item: CollectionItemApiModel;
+}
+
+export interface RefreshTrackingSeasonsApiResponseModel extends TrackingSeasonsApiResponseModel {
+  completedEpisodes: TrackingCompletedEpisodeModel[];
 }
 
 export interface TrackingSeasonsApiRequestModel {
+  hash: string;
   seasons: TrackingSeasonMetadataModel[];
 }
 
@@ -46,9 +51,10 @@ export interface TrackingCompletedEpisodeModel {
 export interface TrackingCompletedEpisodesApiResponseModel {
   completedEpisodes: TrackingCompletedEpisodeModel[];
   lastCompletedEpisode: { season: number; episode: number } | null;
-  item?: CollectionItemApiModel;
+  item: CollectionItemApiModel;
 }
 
 export interface TrackingCompletedEpisodesApiRequestModel {
+  hash: string;
   completedEpisodes: TrackingCompletedEpisodeModel[];
 }

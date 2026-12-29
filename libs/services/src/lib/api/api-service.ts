@@ -16,6 +16,7 @@ import {
   CollectionItemSuggestionsApiResponseModel,
   CollectionMatchedItemsApiRequestModel,
   CollectionStatisticsApiResponseModel,
+  CollectionStatisticsFiltersApiModel,
   CollectionActivityApiModel,
   CollectionItemTypeFilter,
   CreateAccessTokenApiResponseModel,
@@ -30,6 +31,7 @@ import {
   RenameTagApiResponseModel,
   TrackingApiResponseModel,
   TrackingSeasonsApiRequestModel,
+  RefreshTrackingSeasonsApiResponseModel,
   TrackingSeasonsApiResponseModel,
   TrackingCompletedEpisodesApiRequestModel,
   TrackingCompletedEpisodesApiResponseModel,
@@ -47,6 +49,8 @@ import {
   UserAvatarApiRequestModel,
 } from '@shared/models/api-model';
 import { AiQueryRequestModel, AiQueryResponseModel } from '@shared/models/ai-model';
+import { MAX_API_GET_URL_LENGTH } from '@shared/constants/api-const';
+import { setApiQueryParameter } from '@shared/utils/api-query-util';
 import {
   PhotoImportAvailabilityResponseModel,
   PhotoImportRecognizeRequestModel,
@@ -58,9 +62,12 @@ import {
   ExternalMetadataProvidersResponseModel,
   ExternalMetadataSearchResponseModel,
 } from '@shared/models/external-metadata-model';
-import { Observable } from 'rxjs';
+import { Observable, of } from 'rxjs';
 import { BaseApiService } from './base-api-service';
-import { ApiRequestOptions } from './api-request-model';
+import { ApiRequestOptions, TrackingSource } from './api-request-model';
+
+const collectionItemPath = (externalProvider: string, externalItemId: string): string =>
+  `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}`;
 
 @Injectable({
   providedIn: 'root',
@@ -97,10 +104,7 @@ export class ApiService extends BaseApiService {
   }
   private buildQuery(params: Record<string, string | number | boolean | string[] | undefined>): string {
     const queryParams = new URLSearchParams();
-    for (const [key, value] of Object.entries(params)) {
-      if (value === undefined) continue;
-      queryParams.set(key, Array.isArray(value) ? value.join(',') : `${value}`);
-    }
+    for (const [key, value] of Object.entries(params)) setApiQueryParameter(queryParams, key, value);
     const query = queryParams.toString();
     return query ? `?${query}` : '';
   }
@@ -114,8 +118,11 @@ export class ApiService extends BaseApiService {
     cursor: string | null = null,
     limit = 50
   ): Observable<CollectionItemsPageModel> {
-    const query = this.buildQuery({ cursor: cursor ?? undefined, limit, ...filters });
-    return this.paginatedRequest('GET', `/collection-items${query}`);
+    const params = { cursor: cursor ?? undefined, limit, ...filters };
+    const path = `/collection-items${this.buildQuery(params)}`;
+    return this.apiUrl.length + path.length > MAX_API_GET_URL_LENGTH
+      ? this.paginatedRequest('POST', '/collection-items/search', params)
+      : this.paginatedRequest('GET', path);
   }
 
   public getMatchedItems(request: CollectionMatchedItemsApiRequestModel): Observable<CollectionItemsPageModel> {
@@ -184,7 +191,7 @@ export class ApiService extends BaseApiService {
   ): Observable<CompletedApiResponseModel> {
     return this.request(
       'POST',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking${this.buildQuery({ ownerShareCode, sourceListType, markCompleted: true })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking${this.buildQuery({ ownerShareCode, sourceListType, markCompleted: true })}`,
       {}
     );
   }
@@ -193,24 +200,45 @@ export class ApiService extends BaseApiService {
     externalProvider: string,
     externalItemId: string,
     sourceListType?: CollectionListTypeModel,
-    ownerShareCode?: string
+    ownerShareCode?: string,
+    completeSeries?: boolean
   ): Observable<TrackingApiResponseModel> {
     return this.request(
       'POST',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking${this.buildQuery({ sourceListType, ownerShareCode })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking${this.buildQuery({ sourceListType, ownerShareCode, completeSeries })}`,
       {}
     );
   }
 
-  public deleteCompletedItemByExternalId(externalProvider: string, externalItemId: string): Observable<void> {
+  private trackingSourceParams(source?: TrackingSource) {
+    return {
+      sourceOwnerShareCode: source?.ownerShareCode,
+      sourceExternalProvider: source?.externalProvider,
+      sourceExternalItemId: source?.externalItemId,
+    };
+  }
+
+  public deleteCompletedItemByExternalId(
+    externalProvider: string,
+    externalItemId: string,
+    hash: string,
+    source?: TrackingSource
+  ): Observable<void> {
+    const suffix = `${source ? '/from-source' : ''}${this.buildQuery({ hash, ...this.trackingSourceParams(source) })}`;
     return this.request(
       'DELETE',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/completed`
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/completed${suffix}`,
+      undefined,
+      { suppressErrorAlert: !!source }
     );
   }
 
   public deleteAllCompletedMovies(): Observable<MarkAllUncompletedApiResponseModel> {
     return this.request('DELETE', '/collection-items/tracking/completed-movies');
+  }
+
+  public deleteAllTrackedSeries(): Observable<MarkAllUncompletedApiResponseModel> {
+    return this.request('DELETE', '/collection-items/tracking/series/all');
   }
 
   public deleteAllTrackingItems(): Observable<MarkAllUncompletedApiResponseModel> {
@@ -248,7 +276,9 @@ export class ApiService extends BaseApiService {
     limit = 10,
     listType?: CollectionListTypeModel
   ): Observable<CollectionItemSuggestionsApiResponseModel> {
-    return this.request('GET', `/collection-items/suggestions${this.buildQuery({ query, limit, listType })}`);
+    const path = `/collection-items/suggestions${this.buildQuery({ query, limit, listType })}`;
+    if (this.apiUrl.length + path.length > MAX_API_GET_URL_LENGTH) return of({ suggestions: [] });
+    return this.request('GET', path);
   }
 
   public getTagSuggestions(query: string, limit = 10): Observable<TagSuggestionsApiResponseModel> {
@@ -267,17 +297,16 @@ export class ApiService extends BaseApiService {
     externalIds?: ExternalItemIdentityModel[],
     options: ApiRequestOptions = {}
   ): Observable<CollectionItemExistsApiResponseModel> {
-    const externalIdParams = externalIds?.length ? JSON.stringify(externalIds) : undefined;
     return this.request(
-      'GET',
-      `/collection-items/exists${this.buildQuery({ externalIdentitySource, externalIdentityId, ownerShareCode, listType, externalIds: externalIdParams })}`,
-      undefined,
+      'POST',
+      '/collection-items/exists',
+      { externalIdentitySource, externalIdentityId, ownerShareCode, listType, externalIds },
       options
     );
   }
 
   public getStatistics(
-    filters: Pick<CollectionItemFiltersApiModel, 'type'> = {}
+    filters: CollectionStatisticsFiltersApiModel = {}
   ): Observable<CollectionStatisticsApiResponseModel> {
     return this.request('GET', `/collection-items/statistics${this.buildQuery({ ...filters })}`);
   }
@@ -307,7 +336,7 @@ export class ApiService extends BaseApiService {
   ): Observable<ChangeApiResponseModel> {
     return this.request(
       'PUT',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}${this.buildQuery({ ownerShareCode, listType })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}${this.buildQuery({ ownerShareCode, listType })}`,
       { ...item, hash }
     );
   }
@@ -317,12 +346,15 @@ export class ApiService extends BaseApiService {
     externalItemId: string,
     hash: string,
     ownerShareCode?: string,
-    listType?: CollectionListTypeModel
+    listType?: CollectionListTypeModel,
+    source?: TrackingSource
   ): Observable<void> {
-    return this.request(
-      'DELETE',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}${this.buildQuery({ hash, ownerShareCode, listType })}`
-    );
+    const suffix = source
+      ? `/tracking/from-source${this.buildQuery({ hash, ...this.trackingSourceParams(source) })}`
+      : this.buildQuery({ hash, ownerShareCode, listType });
+    return this.request('DELETE', `${collectionItemPath(externalProvider, externalItemId)}${suffix}`, undefined, {
+      suppressErrorAlert: !!source,
+    });
   }
 
   public getCollectionItemShares(
@@ -332,7 +364,7 @@ export class ApiService extends BaseApiService {
   ): Observable<CollectionItemShareApiModel[]> {
     return this.request(
       'GET',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/shares${this.buildQuery({ listType })}`
+      `${collectionItemPath(externalProvider, externalItemId)}/shares${this.buildQuery({ listType })}`
     );
   }
 
@@ -344,7 +376,7 @@ export class ApiService extends BaseApiService {
   ): Observable<void> {
     return this.request(
       'PUT',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/shares${this.buildQuery({ listType })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}/shares${this.buildQuery({ listType })}`,
       { selections }
     );
   }
@@ -445,7 +477,7 @@ export class ApiService extends BaseApiService {
   ): Observable<TrackingSeasonsApiResponseModel> {
     return this.request(
       'GET',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/seasons${this.buildQuery({ ownerShareCode })}`
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/seasons${this.buildQuery({ ownerShareCode })}`
     );
   }
 
@@ -453,10 +485,10 @@ export class ApiService extends BaseApiService {
     externalProvider: string,
     externalItemId: string,
     ownerShareCode?: string
-  ): Observable<TrackingSeasonsApiResponseModel> {
+  ): Observable<RefreshTrackingSeasonsApiResponseModel> {
     return this.request(
       'POST',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/seasons/refresh${this.buildQuery({ ownerShareCode })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/seasons/refresh${this.buildQuery({ ownerShareCode })}`,
       {}
     );
   }
@@ -469,7 +501,7 @@ export class ApiService extends BaseApiService {
   ): Observable<TrackingSeasonsApiResponseModel> {
     return this.request(
       'PUT',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/seasons${this.buildQuery({ ownerShareCode })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/seasons${this.buildQuery({ ownerShareCode })}`,
       request
     );
   }
@@ -477,11 +509,12 @@ export class ApiService extends BaseApiService {
   public deleteTrackingSeasonsByExternalId(
     externalProvider: string,
     externalItemId: string,
+    hash: string,
     ownerShareCode?: string
   ): Observable<TrackingSeasonsApiResponseModel> {
     return this.request(
       'DELETE',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/seasons${this.buildQuery({ ownerShareCode })}`
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/seasons${this.buildQuery({ hash, ownerShareCode })}`
     );
   }
 
@@ -492,7 +525,7 @@ export class ApiService extends BaseApiService {
   ): Observable<TrackingCompletedEpisodesApiResponseModel> {
     return this.request(
       'GET',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/completed-episodes${this.buildQuery({ ownerShareCode })}`
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/completed-episodes${this.buildQuery({ ownerShareCode })}`
     );
   }
 
@@ -505,7 +538,7 @@ export class ApiService extends BaseApiService {
   ): Observable<TrackingCompletedEpisodesApiResponseModel> {
     return this.request(
       'PUT',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/completed-episodes${this.buildQuery({ ownerShareCode })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/completed-episodes${this.buildQuery({ ownerShareCode })}`,
       request,
       options
     );
@@ -519,7 +552,7 @@ export class ApiService extends BaseApiService {
   ): Observable<TrackingCompletedEpisodesApiResponseModel> {
     return this.request(
       'PUT',
-      `/collection-items/${encodeURIComponent(externalProvider)}/${encodeURIComponent(externalItemId)}/tracking/actions/mark-completed${this.buildQuery({ ownerShareCode })}`,
+      `${collectionItemPath(externalProvider, externalItemId)}/tracking/actions/mark-completed${this.buildQuery({ ownerShareCode })}`,
       undefined,
       options
     );

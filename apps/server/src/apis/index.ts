@@ -1,3 +1,4 @@
+import { WRITE_CONTRACT_MEDIA_TYPE } from '@shared/constants/api-const';
 import type { FastifyInstance } from 'fastify';
 import { register as registerGetUserProfile } from './get-user-profile-api';
 import { register as registerChangeUserProfile } from './change-user-profile-api';
@@ -14,8 +15,10 @@ import { register as registerRenameTagManagement } from './rename-tag-management
 import { register as registerChangeToken } from './change-token-api';
 import { register as registerChangeUserSettings } from './change-user-settings-api';
 import { register as registerCollectionItemsExists } from './collection-items-exists-api';
+import { register as registerCollectionItemsExistsByIdentities } from './collection-items-exists-by-identities-api';
 import { register as registerGetCollectionItemShares } from './get-collection-item-shares-api';
 import { register as registerCollectionItemsMatched } from './collection-items-matched-api';
+import { register as registerCollectionItemsSearch } from './collection-items-search-api';
 import { register as registerCollectionItemsSearchSuggestions } from './collection-items-search-suggestions-api';
 import { register as registerChangeTrackingSeasons } from './change-tracking-seasons-api';
 import { register as registerChangeTrackingCompletedEpisodes } from './change-series-completed-episodes-api';
@@ -30,7 +33,10 @@ import { register as registerDeleteMusicItems } from './delete-music-items-api';
 import { register as registerDelete } from './delete-api';
 import { register as registerDeleteIncomingUserShare } from './delete-incoming-user-share-api';
 import { register as registerDeleteCompletedItem } from './delete-tracking-completed-item-api';
+import { register as registerDeleteCompletedItemFromSource } from './delete-tracking-completed-item-from-source-api';
 import { register as registerDeleteCompletedMovies } from './delete-completed-movies-api';
+import { register as registerDeleteTrackedSeries } from './delete-tracked-series-api';
+import { register as registerDeleteTrackingItemFromSource } from './delete-tracking-item-from-source-api';
 import { register as registerDeleteTrackingItems } from './delete-tracking-items-api';
 import { register as registerDeleteTrackingSeasons } from './delete-tracking-seasons-api';
 import { register as registerDeleteUser } from './delete-user-api';
@@ -75,6 +81,13 @@ import { register as registerImport } from './import-api';
 import { register as registerReplaceCollectionItemShares } from './replace-collection-item-shares-api';
 
 export const registerAllApis = (app: FastifyInstance): void => {
+  const parseJson = app.getDefaultJsonParser('error', 'error');
+  app.addContentTypeParser<string>(WRITE_CONTRACT_MEDIA_TYPE, { parseAs: 'string' }, (request, body, done) => {
+    // The version guard is also sent on writes without a request body.
+    if (!body) return done(null, undefined);
+    parseJson(request, body, done);
+  });
+
   registerGetUserProfile(app);
   registerChangeUserProfile(app);
   registerPutUserAvatar(app);
@@ -92,9 +105,11 @@ export const registerAllApis = (app: FastifyInstance): void => {
   registerChangeToken(app);
   registerDeleteUser(app);
   registerGetCollectionItems(app);
+  registerCollectionItemsSearch(app);
   registerCollectionItemsMatched(app);
   registerCollectionItemsSearchSuggestions(app);
   registerCollectionItemsExists(app);
+  registerCollectionItemsExistsByIdentities(app);
   registerGetCollectionItemShares(app);
   registerReplaceCollectionItemShares(app);
   registerRandomItem(app);
@@ -111,6 +126,9 @@ export const registerAllApis = (app: FastifyInstance): void => {
   registerDeleteBooksItems(app);
   registerDeleteMusicItems(app);
   registerDeleteCompletedItem(app);
+  registerDeleteCompletedItemFromSource(app);
+  registerDeleteTrackedSeries(app);
+  registerDeleteTrackingItemFromSource(app);
   registerDeleteTrackingItems(app);
   registerRefreshExternalRatings(app);
   registerRefreshImages(app);

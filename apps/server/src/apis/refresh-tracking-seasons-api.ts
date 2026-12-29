@@ -1,12 +1,15 @@
 import { API_PREFIX } from '@shared/constants/api-const';
 import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
-import { TrackingSeasonsApiResponseModel } from '@shared/models/api-model';
+import { RefreshTrackingSeasonsApiResponseModel } from '@shared/models/api-model';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
 import { syncTrackingCompletedTagByExternalId } from '../core/database/repositories/collection';
-import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
-import { deleteCompletedEpisodesOutsideSeasonsByExternalId } from '../core/database/repositories/series-completed-episodes-repository';
-import { resolveTrackingSeriesTarget } from '../core/utils/tracking-series-target-util';
+import {
+  findTrackingSeasonsByExternalId,
+  replaceTrackingSeasonsByExternalId,
+} from '../core/database/repositories/tracking-season-repository';
+import { findCompletedEpisodesByExternalId } from '../core/database/repositories/series-completed-episodes-repository';
+import { recheckTrackingSeriesUpdate, resolveTrackingSeriesTarget } from '../core/utils/tracking-series-target-util';
 import { jwtGuard } from '../core/jwt';
 import { fetchSeriesSeasonMetadata } from '../core/external-metadata/series-season-metadata';
 import { withErrorHandler } from '../core/utils/api-error-handler';
@@ -31,28 +34,37 @@ export const register = (app: FastifyInstance): void => {
     const trackerExternalItemId = trackerItem.external_item_id ?? trackerItem.imdb_id;
     if (!trackerExternalItemId) return response.code(404).send();
 
-    const seasons = await fetchSeriesSeasonMetadata(trackerItem.external_provider, trackerExternalItemId);
-    const savedSeasons = replaceTrackingSeasonsByExternalId(
-      db,
-      target.ownerHash,
-      trackerItem.external_provider,
-      trackerExternalItemId,
-      seasons
+    const metadata = await fetchSeriesSeasonMetadata(trackerItem.external_provider, trackerExternalItemId).catch(
+      () => undefined
     );
-    deleteCompletedEpisodesOutsideSeasonsByExternalId(
-      db,
-      target.ownerHash,
-      trackerItem.external_provider,
-      trackerExternalItemId,
-      savedSeasons
-    );
-    const item = syncTrackingCompletedTagByExternalId(
-      db,
-      target.ownerHash,
-      trackerItem.external_provider,
-      trackerExternalItemId
-    );
-    const result: TrackingSeasonsApiResponseModel = { seasons: savedSeasons, item };
+    const result = db.transaction((): RefreshTrackingSeasonsApiResponseModel | number => {
+      const status = recheckTrackingSeriesUpdate(
+        db,
+        request.usernameHash,
+        trackerItem,
+        trackerExternalItemId,
+        'refresh'
+      );
+      if (status !== 200) return status;
+      if (!metadata?.seasons.length || metadata.partial) return 502;
+
+      // Older providers cannot flag partial results. Only a manual edit may remove saved episodes.
+      const identity = [db, target.ownerHash, trackerItem.external_provider, trackerExternalItemId] as const;
+      const counts = new Map(metadata.seasons.map(({ season, episodes }) => [season, episodes]));
+      const completedEpisodes = findCompletedEpisodesByExternalId(...identity);
+      if (
+        findTrackingSeasonsByExternalId(...identity).some(
+          ({ season, episodes }) => (counts.get(season) ?? 0) < episodes
+        ) ||
+        completedEpisodes.some(({ season, episode }) => (counts.get(season) ?? 0) < episode)
+      )
+        return 502;
+
+      const seasons = replaceTrackingSeasonsByExternalId(...identity, metadata.seasons);
+      const item = syncTrackingCompletedTagByExternalId(...identity)!;
+      return { seasons, item, completedEpisodes };
+    })();
+    if (typeof result === 'number') return response.code(result).send();
     response.send(result);
   });
 

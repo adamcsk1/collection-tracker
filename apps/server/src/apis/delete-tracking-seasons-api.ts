@@ -1,5 +1,4 @@
 import { API_PREFIX } from '@shared/constants/api-const';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import { TrackingSeasonsApiResponseModel } from '@shared/models/api-model';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
@@ -8,34 +7,18 @@ import { deleteTrackingSeasonsByExternalId } from '../core/database/repositories
 import { deleteCompletedEpisodesByExternalId } from '../core/database/repositories/series-completed-episodes-repository';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
-import { resolveTrackingSeriesTarget } from '../core/utils/tracking-series-target-util';
+import { updateTrackingSeries } from '../core/utils/tracking-series-target-util';
 
 export const register = (app: FastifyInstance): void => {
-  const handler = withErrorHandler(async (request, response) => {
-    const { externalIdentitySource, externalIdentityId } = request.params as Record<string, string>;
-    if (!isExternalItemIdentitySourceName(externalIdentitySource)) return response.code(400).send();
+  const handler = withErrorHandler((request, response) => {
     const db = getDatabase();
     const query = (request.query ?? {}) as Record<string, unknown>;
-    const target = resolveTrackingSeriesTarget(
-      db,
-      request.usernameHash,
-      query.ownerShareCode,
-      externalIdentitySource,
-      externalIdentityId,
-      'update'
-    );
-    if (target.status !== 200) return response.code(target.status).send();
-    const targetExternalItemId = target.item.external_item_id ?? externalIdentityId;
-
-    deleteTrackingSeasonsByExternalId(db, target.ownerHash, target.item.external_provider, targetExternalItemId);
-    deleteCompletedEpisodesByExternalId(db, target.ownerHash, target.item.external_provider, targetExternalItemId);
-    const item = syncTrackingCompletedTagByExternalId(
-      db,
-      target.ownerHash,
-      target.item.external_provider,
-      targetExternalItemId
-    );
-    const result: TrackingSeasonsApiResponseModel = { seasons: [], item };
+    const result = updateTrackingSeries<TrackingSeasonsApiResponseModel>(db, request, query.hash, (...identity) => {
+      deleteTrackingSeasonsByExternalId(db, ...identity);
+      deleteCompletedEpisodesByExternalId(db, ...identity);
+      return { seasons: [], item: syncTrackingCompletedTagByExternalId(db, ...identity)! };
+    });
+    if (typeof result === 'number') return response.code(result).send();
     response.send(result);
   });
 

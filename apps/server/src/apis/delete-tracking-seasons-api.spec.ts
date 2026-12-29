@@ -1,5 +1,6 @@
 import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
+import { trackerHash } from '../../test/mocks/tracker-hash-mock';
 import { getDatabase } from '../core/database/database';
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { insertShare } from '../../test/mocks/share-mock';
@@ -61,6 +62,7 @@ describe('delete-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+      query: { hash: trackerHash() },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -102,7 +104,7 @@ describe('delete-tracking-seasons-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      query: { ownerShareCode: getUserShareCode('owner') },
+      query: { ownerShareCode: getUserShareCode('owner'), hash: trackerHash('tt-series', 'owner') },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);

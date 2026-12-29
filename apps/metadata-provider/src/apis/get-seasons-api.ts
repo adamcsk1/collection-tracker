@@ -10,6 +10,6 @@ export const register = (app: FastifyInstance): void => {
       response.code(404).send();
       return;
     }
-    response.send({ data: { seasons: await provider.getSeriesSeasons(providerItemId) } });
+    response.send({ data: await provider.getSeriesSeasons(providerItemId) });
   });
 };

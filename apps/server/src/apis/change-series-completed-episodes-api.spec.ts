@@ -1,5 +1,6 @@
 import { buildApp } from '../../test/mocks/build-app-mock';
 import { mockResponse } from '../../test/mocks/response-mock';
+import { trackerHash } from '../../test/mocks/tracker-hash-mock';
 import { getDatabase } from '../core/database/database';
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { insertShare } from '../../test/mocks/share-mock';
@@ -53,6 +54,7 @@ describe('change-watching-completed-episodes-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
       body: {
+        hash: trackerHash(),
         completedEpisodes: [
           { season: 2, episode: 3 },
           { season: 1, episode: 5 },
@@ -76,6 +78,83 @@ describe('change-watching-completed-episodes-api', () => {
         item: expect.objectContaining({ IMDbId: 'tt-series' }),
       })
     );
+  });
+
+  it.each([
+    { season: true, episode: [1] },
+    { season: '1', episode: 1 },
+    { season: 1, episode: '1' },
+  ])('rejects coercible progress %j without replacing watched episodes', async (episode) => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 3)').run(itemId);
+    db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 3)').run(itemId);
+    const hash = trackerHash();
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+        body: { hash, completedEpisodes: [episode] },
+      },
+      response
+    );
+    (await import('./change-series-completed-episodes-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(400);
+    expect(trackerHash()).toBe(hash);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([3]);
+  });
+
+  it('does not replace legacy progress that the episode editor cannot display', async () => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 1)').run(itemId);
+    db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 3)').run(itemId);
+    const hash = trackerHash();
+    for (const completedEpisodes of [[], [{ season: 1, episode: 1 }]]) {
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp(
+        {
+          usernameHash: 'user',
+          params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+          body: { hash, completedEpisodes },
+        },
+        response
+      );
+      (await import('./change-series-completed-episodes-api')).register(app);
+      await handlerPromise();
+      expect(response.code).toHaveBeenCalledWith(409);
+      expect(trackerHash()).toBe(hash);
+      expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([3]);
+    }
+  });
+
+  it('rejects a second save from the same empty episode baseline', async () => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    db.prepare('INSERT INTO series_tracking_seasons (item_id, season, episodes) VALUES (?, 1, 2)').run(itemId);
+    const hash = trackerHash();
+    const save = async (episode: number) => {
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp(
+        {
+          usernameHash: 'user',
+          params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+          body: { hash, completedEpisodes: [{ season: 1, episode }] },
+        },
+        response
+      );
+      (await import('./change-series-completed-episodes-api')).register(app);
+      await handlerPromise();
+      return response;
+    };
+    const first = await save(1);
+    expect(first.send).toHaveBeenCalledWith(
+      expect.objectContaining({ item: expect.objectContaining({ hash: trackerHash() }) })
+    );
+    expect((await save(2)).code).toHaveBeenCalledWith(409);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual([1]);
   });
 
   it('updates only shared owner completed episodes with exact update permission', async () => {
@@ -102,7 +181,7 @@ describe('change-watching-completed-episodes-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
       query: { ownerShareCode: getUserShareCode('owner') },
-      body: { completedEpisodes: [{ season: 1, episode: 2 }] },
+      body: { hash: trackerHash('tt-series', 'owner'), completedEpisodes: [{ season: 1, episode: 2 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -161,7 +240,7 @@ describe('change-watching-completed-episodes-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { completedEpisodes: [] },
+      body: { hash: trackerHash(), completedEpisodes: [] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -188,6 +267,7 @@ describe('change-watching-completed-episodes-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
       body: {
+        hash: trackerHash(),
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 1, episode: 2 },
@@ -217,6 +297,7 @@ describe('change-watching-completed-episodes-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
       body: {
+        hash: trackerHash(),
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 2, episode: 1 },
@@ -244,7 +325,7 @@ describe('change-watching-completed-episodes-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { completedEpisodes: [{ season: 1, episode: 3 }] },
+      body: { hash: trackerHash(), completedEpisodes: [{ season: 1, episode: 3 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -270,7 +351,7 @@ describe('change-watching-completed-episodes-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { completedEpisodes: [{ season: 1, episode: 1 }] },
+      body: { hash: trackerHash(), completedEpisodes: [{ season: 1, episode: 1 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -291,7 +372,7 @@ describe('change-watching-completed-episodes-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { completedEpisodes: [{ season: 0, episode: 1 }] },
+      body: { hash: trackerHash(), completedEpisodes: [{ season: 0, episode: 1 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -308,7 +389,7 @@ describe('change-watching-completed-episodes-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { completedEpisodes: [{ season: 1, episode: 0 }] },
+      body: { hash: trackerHash(), completedEpisodes: [{ season: 1, episode: 0 }] },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);
@@ -326,6 +407,7 @@ describe('change-watching-completed-episodes-api', () => {
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
       body: {
+        hash: trackerHash(),
         completedEpisodes: [
           { season: 1, episode: 1 },
           { season: 1, episode: 1 },
@@ -347,7 +429,7 @@ describe('change-watching-completed-episodes-api', () => {
     const response = mockResponse();
     const request: any = {
       params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
-      body: { completedEpisodes: null },
+      body: { hash: trackerHash(), completedEpisodes: null },
       usernameHash: 'user',
     };
     const { app, handlerPromise } = buildApp(request, response);

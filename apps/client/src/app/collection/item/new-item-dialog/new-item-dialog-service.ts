@@ -243,26 +243,16 @@ export class NewItemDialogService {
           collectionItem.externalProvider,
           collectionItem.externalItemId,
           undefined,
-          targetOwnerShareCode
+          targetOwnerShareCode,
+          true
         )
         .pipe(
-          mergeMap((response) =>
-            this.api
-              .markAllTrackingCompletedByExternalId(
-                collectionItem.externalProvider,
-                collectionItem.externalItemId,
-                {},
-                targetOwnerShareCode
-              )
-              .pipe(
-                map((watchedResponse) => ({
-                  collectionItem,
-                  finishedItem: null,
-                  trackingItem: watchedResponse.item ?? response.item,
-                  trackerUpdateFailed: false,
-                }))
-              )
-          ),
+          map(({ item }) => ({
+            collectionItem,
+            finishedItem: null,
+            trackingItem: item,
+            trackerUpdateFailed: !item.watchedAt,
+          })),
           catchError(() => of(trackerUpdateFailure))
         );
     }

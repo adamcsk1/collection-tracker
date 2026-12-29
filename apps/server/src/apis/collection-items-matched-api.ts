@@ -4,7 +4,6 @@ import {
   MAX_COLLECTION_FILTER_TAGS,
 } from '@shared/constants/collection-filter-api-const';
 import { MAX_COLLECTION_MATCHED_ITEM_IDENTITIES } from '@shared/constants/collection-matched-items-api-const';
-import { isExternalItemIdentitySourceName } from '@shared/utils/external-metadata-provider-util';
 import { CollectionItemFiltersApiModel, CollectionMatchedItemsApiRequestModel } from '@shared/models/api-model';
 import type { FastifyInstance } from 'fastify';
 import { getDatabase } from '../core/database/database';
@@ -12,6 +11,7 @@ import { searchCollectionItems } from '../core/database/repositories/collection'
 import { resolveCanonicalItemRanksForIdentities } from '../core/database/repositories/external-item-identity-repository';
 import { jwtGuard } from '../core/jwt';
 import { withErrorHandler } from '../core/utils/api-error-handler';
+import { isValidCollectionIdentity } from '../core/utils/collection-item-util';
 import { CursorValidationError, isCursorToken } from '../core/utils/cursor-util';
 import { isCollectionJsonLimit } from '../core/utils/query-parse-util';
 
@@ -63,13 +63,7 @@ export const register = (app: FastifyInstance): void => {
       if (
         !Array.isArray(body?.identities) ||
         body.identities.length > MAX_COLLECTION_MATCHED_ITEM_IDENTITIES ||
-        body.identities.some(
-          (identity) =>
-            typeof identity?.source !== 'string' ||
-            !isExternalItemIdentitySourceName(identity.source) ||
-            typeof identity?.id !== 'string' ||
-            !identity.id.trim()
-        ) ||
+        body.identities.some((identity) => !isValidCollectionIdentity(identity?.source, identity?.id)) ||
         !filtersValid ||
         (body.cursor !== undefined && !isCursorToken(body.cursor)) ||
         (body.limit !== undefined && !isCollectionJsonLimit(body.limit))

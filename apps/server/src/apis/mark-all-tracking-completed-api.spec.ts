@@ -8,6 +8,7 @@ import { insertShare, insertShareTestCollectionItem } from '../../test/mocks/sha
 import { getUserShareCode } from '../core/database/repositories/user-repository';
 import { replaceCollectionItemSelections } from '../core/database/repositories/share-repository';
 import { findCollectionItemByExternalIdOrCanonicalItemId } from '../core/database/repositories/collection';
+import { replaceTrackingSeasonsByExternalId } from '../core/database/repositories/tracking-season-repository';
 
 describe('mark-all-tracking-completed-api', () => {
   afterEach(() => {
@@ -54,6 +55,9 @@ describe('mark-all-tracking-completed-api', () => {
     ).toEqual({
       completed_at: expect.any(String),
     });
+    const first = response.send.mock.calls[0][0];
+    await handlerPromise();
+    expect(response.send).toHaveBeenLastCalledWith(first);
   });
 
   it('fetches missing season metadata before marking all episodes watched', async () => {
@@ -92,6 +96,138 @@ describe('mark-all-tracking-completed-api', () => {
     ).toEqual({
       completed_at: expect.any(String),
     });
+  });
+
+  it.each([null, 0, 2])('uses concurrent custom seasons when the provider returns %j episodes', async (episodes) => {
+    insertTrackingItem();
+    const db = getDatabase();
+    vi.stubGlobal('fetch', async () => {
+      replaceTrackingSeasonsByExternalId(db, 'user', 'omdb', 'tt-series', [{ season: 1, episodes: 3 }]);
+      if (episodes === null) return metadataServiceResponse(null, 503);
+      return metadataServiceResponse({ seasons: episodes ? [{ season: 1, episodes }] : [] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+      },
+      response
+    );
+    const { register } = await import('./mark-all-tracking-completed-api');
+    register(app);
+    await handlerPromise();
+    expect(response.send).toHaveBeenCalledWith(
+      expect.objectContaining({ lastCompletedEpisode: { season: 1, episode: 3 } })
+    );
+    expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual([3]);
+  });
+
+  it.each([true, false])('does not overwrite newer progress during initialization (cleared: %s)', async (cleared) => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    vi.stubGlobal('fetch', async () => {
+      replaceTrackingSeasonsByExternalId(db, 'user', 'omdb', 'tt-series', [{ season: 1, episodes: 3 }]);
+      db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 1)').run(itemId);
+      if (cleared) db.prepare('DELETE FROM series_completed_episodes WHERE item_id = ?').run(itemId);
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      { usernameHash: 'user', params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' } },
+      response
+    );
+    (await import('./mark-all-tracking-completed-api')).register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(409);
+    expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual(cleared ? [] : [1]);
+    expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual([3]);
+  });
+
+  it.each(['deleted', 'short', 'missing', 'unavailable'])(
+    'preserves progress and rejects %s season metadata',
+    async (state) => {
+      const itemId = insertTrackingItem();
+      const db = getDatabase();
+      if (state === 'short')
+        replaceTrackingSeasonsByExternalId(db, 'user', 'omdb', 'tt-series', [{ season: 1, episodes: 1 }]);
+      if (state !== 'deleted')
+        db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 1, 3)').run(itemId);
+      vi.stubGlobal('fetch', async () => {
+        if (state === 'deleted') {
+          replaceTrackingSeasonsByExternalId(db, 'user', 'omdb', 'tt-series', [{ season: 1, episodes: 3 }]);
+          db.prepare('DELETE FROM series_tracking_seasons').run();
+        }
+        if (state === 'unavailable') return metadataServiceResponse(null, 503);
+        return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+      });
+      const response = mockResponse();
+      const { app, handlerPromise } = buildApp(
+        { usernameHash: 'user', params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' } },
+        response
+      );
+      (await import('./mark-all-tracking-completed-api')).register(app);
+      await handlerPromise();
+      expect(response.code).toHaveBeenCalledWith(409);
+      expect(db.prepare('SELECT episodes FROM series_tracking_seasons').pluck().all()).toEqual(
+        state === 'short' ? [1] : []
+      );
+      expect(db.prepare('SELECT episode FROM series_completed_episodes').pluck().all()).toEqual(
+        state === 'deleted' ? [] : [3]
+      );
+      expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBeNull();
+    }
+  );
+
+  it('does not complete an edited series through its former primary identity', async () => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    vi.stubGlobal('fetch', async () => {
+      db.prepare("UPDATE collection_items SET external_item_id = 'edited' WHERE id = ?").run(itemId);
+      replaceTrackingSeasonsByExternalId(db, 'user', 'omdb', 'edited', [{ season: 2, episodes: 8 }]);
+      db.prepare('INSERT INTO series_completed_episodes (item_id, season, episode) VALUES (?, 2, 1)').run(itemId);
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+      },
+      response
+    );
+    const { register } = await import('./mark-all-tracking-completed-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(404);
+    expect(db.prepare('SELECT season, episode FROM series_completed_episodes').all()).toEqual([
+      { season: 2, episode: 1 },
+    ]);
+    expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBeNull();
+  });
+
+  it('does not complete a replacement movie while metadata is pending', async () => {
+    const itemId = insertTrackingItem();
+    const db = getDatabase();
+    vi.stubGlobal('fetch', async () => {
+      db.prepare("UPDATE collection_items SET content_type = 'movie' WHERE id = ?").run(itemId);
+      return metadataServiceResponse({ seasons: [{ season: 1, episodes: 2 }] });
+    });
+    const response = mockResponse();
+    const { app, handlerPromise } = buildApp(
+      {
+        usernameHash: 'user',
+        params: { externalIdentitySource: 'omdb', externalIdentityId: 'tt-series' },
+      },
+      response
+    );
+    const { register } = await import('./mark-all-tracking-completed-api');
+    register(app);
+    await handlerPromise();
+    expect(response.code).toHaveBeenCalledWith(404);
+    expect(db.prepare('SELECT * FROM series_tracking_seasons').all()).toEqual([]);
+    expect(db.prepare('SELECT * FROM series_completed_episodes').all()).toEqual([]);
+    expect(db.prepare('SELECT completed_at FROM collection_item_tracker_state').pluck().get()).toBeNull();
   });
 
   it('fetches missing season metadata for items matched by imdb identity', async () => {

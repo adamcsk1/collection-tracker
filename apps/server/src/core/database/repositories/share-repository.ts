@@ -9,6 +9,7 @@ import Database from 'better-sqlite3';
 import {
   CollectionItemShareDetails,
   CollectionItemShareSelection,
+  SelectedItemShareRow,
   ShareScopeItemAccess,
   UserShareDetailsModel,
   UserShareDetailsRow,
@@ -91,6 +92,21 @@ export const findSharesForUser = (db: Database.Database, usernameHash: string): 
   return [...shares.values()];
 };
 
+const pruneInvalidOwnerDefaults = (db: Database.Database, ownerHash: string, sharedWithHash: string | null): void => {
+  db.prepare(
+    `DELETE FROM collection_owner_defaults
+     WHERE owner_username_hash = @ownerHash AND (@sharedWithHash IS NULL OR username_hash = @sharedWithHash)
+       AND NOT EXISTS (
+         SELECT 1 FROM user_share_grants
+         WHERE owner_username_hash = collection_owner_defaults.owner_username_hash
+           AND shared_with_username_hash = collection_owner_defaults.username_hash
+           AND list_type = collection_owner_defaults.list_type
+           AND content_type = collection_owner_defaults.content_type
+           AND can_create = 1
+       )`
+  ).run({ ownerHash, sharedWithHash });
+};
+
 export const upsertShare = (
   db: Database.Database,
   ownerHash: string,
@@ -122,13 +138,6 @@ export const upsertShare = (
        scope_mode = excluded.scope_mode`
   );
 
-  const deleteScopeSelections = db.prepare(
-    `DELETE FROM user_share_item_selections
-     WHERE owner_username_hash = ? AND shared_with_username_hash = ?
-       AND collection_item_id IN (
-         SELECT id FROM collection_items WHERE username_hash = ? AND list_type = ? AND content_type = ?
-       )`
-  );
   const hasScopeSelections = db.prepare(
     `SELECT 1 FROM user_share_item_selections selected
      INNER JOIN collection_items selected_item ON selected_item.id = selected.collection_item_id
@@ -145,35 +154,24 @@ export const upsertShare = (
     upsertRelationship.run(ownerHash, sharedWithHash);
     const existingGrants = db
       .prepare(
-        `SELECT list_type, content_type, scope_mode FROM user_share_grants
-         WHERE owner_username_hash = ? AND shared_with_username_hash = ?`
+        `SELECT grants.list_type, grants.content_type, grants.scope_mode, defaults.username_hash IS NOT NULL AS is_default_owner
+         FROM user_share_grants grants
+         LEFT JOIN collection_owner_defaults defaults
+           ON defaults.username_hash = grants.shared_with_username_hash
+          AND defaults.owner_username_hash = grants.owner_username_hash
+          AND defaults.list_type = grants.list_type AND defaults.content_type = grants.content_type
+         WHERE grants.owner_username_hash = ? AND grants.shared_with_username_hash = ?`
       )
-      .all(ownerHash, sharedWithHash) as Array<Pick<UserShareGrantRow, 'list_type' | 'content_type' | 'scope_mode'>>;
+      .all(ownerHash, sharedWithHash) as Array<
+      Pick<SelectedItemShareRow, 'list_type' | 'content_type' | 'scope_mode' | 'is_default_owner'>
+    >;
 
     for (const existingGrant of existingGrants) {
       const scopeKey = `${existingGrant.list_type}:${existingGrant.content_type}`;
       const desiredGrant = desiredGrants.get(scopeKey);
-      if (!desiredGrant) {
-        deleteScopeSelections.run(
-          ownerHash,
-          sharedWithHash,
-          ownerHash,
-          existingGrant.list_type,
-          existingGrant.content_type
-        );
+      // Grant modes are immutable. Deleting the grant also clears its selections and default.
+      if (desiredGrant?.readMode !== existingGrant.scope_mode) {
         deleteGrant.run(ownerHash, sharedWithHash, existingGrant.list_type, existingGrant.content_type);
-        continue;
-      }
-
-      const desiredMode = desiredGrant.readMode;
-      if (desiredMode === 'all' && existingGrant.scope_mode === 'selected') {
-        deleteScopeSelections.run(
-          ownerHash,
-          sharedWithHash,
-          ownerHash,
-          existingGrant.list_type,
-          existingGrant.content_type
-        );
       }
     }
 
@@ -200,18 +198,18 @@ export const upsertShare = (
       );
     }
 
-    db.prepare(
-      `DELETE FROM collection_owner_defaults
-       WHERE username_hash = ? AND owner_username_hash = ?
-         AND NOT EXISTS (
-           SELECT 1 FROM user_share_grants
-           WHERE owner_username_hash = ?
-             AND shared_with_username_hash = collection_owner_defaults.username_hash
-             AND list_type = collection_owner_defaults.list_type
-             AND content_type = collection_owner_defaults.content_type
-             AND can_create = 1
-         )`
-    ).run(sharedWithHash, ownerHash, ownerHash);
+    for (const existingGrant of existingGrants) {
+      if (!existingGrant.is_default_owner || existingGrant.scope_mode !== 'selected') continue;
+      const desired = desiredGrants.get(`${existingGrant.list_type}:${existingGrant.content_type}`);
+      if (desired?.readMode === 'all' && desired.canCreate) {
+        db.prepare(
+          `INSERT INTO collection_owner_defaults (username_hash, list_type, content_type, owner_username_hash)
+          VALUES (?, ?, ?, ?)`
+        ).run(sharedWithHash, desired.listType, desired.contentType, ownerHash);
+      }
+    }
+
+    pruneInvalidOwnerDefaults(db, ownerHash, sharedWithHash);
   });
 
   run();
@@ -432,6 +430,61 @@ export const findCollectionItemShares = (
           },
   }));
 
+export const findSelectedItemShares = (db: Database.Database, ownerHash: string): SelectedItemShareRow[] =>
+  db
+    .prepare(
+      `SELECT grants.*, item.external_provider, item.external_item_id, selected.created_at,
+              defaults.username_hash IS NOT NULL AS is_default_owner
+       FROM user_share_item_selections selected
+       JOIN collection_items item ON item.id = selected.collection_item_id AND item.username_hash = selected.owner_username_hash
+       JOIN user_share_grants grants
+         ON grants.owner_username_hash = selected.owner_username_hash
+        AND grants.shared_with_username_hash = selected.shared_with_username_hash
+        AND grants.list_type = item.list_type AND grants.content_type = item.content_type
+       LEFT JOIN collection_owner_defaults defaults
+         ON defaults.username_hash = grants.shared_with_username_hash
+        AND defaults.owner_username_hash = grants.owner_username_hash
+        AND defaults.list_type = grants.list_type AND defaults.content_type = grants.content_type
+       WHERE selected.owner_username_hash = ? AND grants.scope_mode = 'selected' AND item.external_item_id IS NOT NULL`
+    )
+    .all(ownerHash) as SelectedItemShareRow[];
+
+export const restoreSelectedItemShares = (
+  db: Database.Database,
+  ownerHash: string,
+  shares: SelectedItemShareRow[]
+): void => {
+  // Only the original physical identity can inherit access, never an alias supplied by the import.
+  const findItem = db.prepare(
+    `SELECT id FROM collection_items
+     WHERE username_hash = @owner_username_hash AND list_type = @list_type AND content_type = @content_type
+       AND external_provider = @external_provider AND external_item_id = @external_item_id`
+  );
+  const restoreGrant = db.prepare(
+    `INSERT INTO user_share_grants
+       (id, owner_username_hash, shared_with_username_hash, list_type, content_type, can_read, can_create, can_update, can_delete, scope_mode)
+     VALUES (@id, @owner_username_hash, @shared_with_username_hash, @list_type, @content_type, @can_read, @can_create, @can_update, @can_delete, 'selected')
+     ON CONFLICT(id) DO NOTHING`
+  );
+  const restoreSelection = db.prepare(
+    `INSERT INTO user_share_item_selections (owner_username_hash, shared_with_username_hash, collection_item_id, created_at)
+     VALUES (?, ?, ?, ?)`
+  );
+  const restoreDefault = db.prepare(
+    `INSERT INTO collection_owner_defaults (username_hash, list_type, content_type, owner_username_hash)
+     VALUES (@shared_with_username_hash, @list_type, @content_type, @owner_username_hash)
+     ON CONFLICT(username_hash, list_type, content_type) DO NOTHING`
+  );
+  for (const share of shares) {
+    const item = findItem.get(share) as { id: number } | undefined;
+    if (!item) continue;
+    restoreGrant.run(share);
+    restoreSelection.run(share.owner_username_hash, share.shared_with_username_hash, item.id, share.created_at);
+    if (share.is_default_owner && share.can_create) restoreDefault.run(share);
+  }
+  pruneInvalidOwnerDefaults(db, ownerHash, null);
+};
+
 export const replaceCollectionItemSelections = (
   db: Database.Database,
   ownerHash: string,
@@ -473,24 +526,7 @@ export const replaceCollectionItemSelections = (
         item.list_type,
         item.content_type
       );
-      db.prepare(
-        `DELETE FROM collection_owner_defaults
-         WHERE username_hash = ? AND owner_username_hash = ? AND list_type = ? AND content_type = ?
-           AND NOT EXISTS (
-             SELECT 1 FROM user_share_grants
-             WHERE owner_username_hash = ? AND shared_with_username_hash = ?
-               AND list_type = ? AND content_type = ? AND can_create = 1
-           )`
-      ).run(
-        row.shared_with_username_hash,
-        ownerHash,
-        item.list_type,
-        item.content_type,
-        ownerHash,
-        row.shared_with_username_hash,
-        item.list_type,
-        item.content_type
-      );
+      pruneInvalidOwnerDefaults(db, ownerHash, row.shared_with_username_hash);
     }
 
     for (const selection of selections) {

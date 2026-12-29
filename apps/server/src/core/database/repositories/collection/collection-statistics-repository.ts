@@ -1,53 +1,39 @@
 import {
-  CollectionItemFiltersApiModel,
+  CollectionStatisticsFiltersApiModel,
   CollectionItemTypeFilter,
   CollectionStatisticsApiResponseModel,
 } from '@shared/models/api-model';
 import Database from 'better-sqlite3';
-import { buildItemWhere, canonicalOrExactIdentityMatch } from './collection-query';
+import { buildItemWhere, trackingTwinId } from './collection-query';
 import type { AllSummaryRow, SpecificSummaryRow } from './collection-statistics-model';
 
 export const getCollectionStatistics = (
   db: Database.Database,
   viewerUsernameHash: string,
-  filters?: CollectionItemFiltersApiModel
+  filters?: CollectionStatisticsFiltersApiModel
 ): CollectionStatisticsApiResponseModel => {
   const scope: 'all' | CollectionItemTypeFilter = filters?.type ?? 'all';
   const queryParts = buildItemWhere(viewerUsernameHash, scope === 'all' ? undefined : { type: scope });
   const whereSql = queryParts.where.join(' AND ');
   const matchingItemsSql = `SELECT id FROM collection_items WHERE ${whereSql}`;
 
-  const trackerExists = (stateCondition?: string): string => `EXISTS (
-    SELECT 1
-    FROM collection_items current_viewer_tracker
-    ${stateCondition === undefined ? '' : 'LEFT JOIN collection_item_tracker_state tracker_state ON tracker_state.item_id = current_viewer_tracker.id'}
-    WHERE current_viewer_tracker.username_hash = ?
-      AND current_viewer_tracker.list_type = 'tracking'
-      AND current_viewer_tracker.content_type = collection_items.content_type
-      AND ${canonicalOrExactIdentityMatch('current_viewer_tracker')}
-      ${stateCondition === undefined ? '' : `AND ${stateCondition}`}
-  )`;
-
   let specificSummary: SpecificSummaryRow | undefined;
   if (scope !== 'all') {
-    const trackedCondition = trackerExists();
-    const completedCondition = trackerExists('tracker_state.completed_at IS NOT NULL');
-    const inProgressCondition = trackerExists(
-      scope === 'book' || scope === 'album'
-        ? 'tracker_state.completed_at IS NULL AND COALESCE(tracker_state.progress_current, 0) > 0'
-        : 'tracker_state.completed_at IS NULL'
-    );
+    const progressRequired = scope === 'book' || scope === 'album';
     specificSummary = db
       .prepare(
         `SELECT COUNT(*) AS total,
                 COALESCE(SUM(collection_items.favorite = 1), 0) AS favorites,
-                COALESCE(SUM(${trackedCondition}), 0) AS tracked,
-                COALESCE(SUM(${completedCondition}), 0) AS completed,
-                COALESCE(SUM(${inProgressCondition}), 0) AS in_progress
+                COUNT(twin.id) AS tracked,
+                COUNT(tracker_state.completed_at) AS completed,
+                COUNT(twin.id) FILTER (WHERE tracker_state.completed_at IS NULL
+                  ${progressRequired ? 'AND tracker_state.progress_current > 0' : ''}) AS in_progress
          FROM collection_items
+         LEFT JOIN collection_items twin ON twin.id = ${trackingTwinId('collection_items')}
+         LEFT JOIN collection_item_tracker_state tracker_state ON tracker_state.item_id = twin.id
          WHERE ${whereSql}`
       )
-      .get(viewerUsernameHash, viewerUsernameHash, viewerUsernameHash, ...queryParts.params) as SpecificSummaryRow;
+      .get(viewerUsernameHash, ...queryParts.params) as SpecificSummaryRow;
   }
 
   const tagCounts = db
@@ -55,7 +41,7 @@ export const getCollectionStatistics = (
       `SELECT MIN(tag) AS tag, COUNT(DISTINCT item_id) as count
        FROM collection_item_tags
         WHERE item_id IN (${matchingItemsSql})
-        GROUP BY LOWER(tag)
+        GROUP BY ${filters?.exactTags ? 'tag COLLATE BINARY' : 'unicode_lower(tag)'}
         ORDER BY count DESC, tag`
     )
     .all(...queryParts.params) as Array<{ tag: string; count: number }>;
@@ -65,7 +51,7 @@ export const getCollectionStatistics = (
       `SELECT MIN(genre) AS genre, COUNT(DISTINCT item_id) as count
        FROM collection_item_genres
        WHERE item_id IN (${matchingItemsSql})
-       GROUP BY LOWER(genre)
+       GROUP BY unicode_lower(genre)
        ORDER BY count DESC, genre`
     )
     .all(...queryParts.params) as Array<{ genre: string; count: number }>;
