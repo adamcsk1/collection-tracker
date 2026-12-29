@@ -6,9 +6,10 @@ For every REST API change, follow the [REST API and MCP parity rule](.opencode/p
 
 The GitHub Copilot files in `.github/` are bridge files only. They point Copilot at the `.opencode/` source-of-truth files and should not contain duplicated long-form rules.
 
-Project-specific OpenCode agents live in `.opencode/agents/`:
+Use OpenCode's built-in Build agent for implementation and Plan for planning. Both load the shared project and review instructions.
 
-- `coder` - general implementation work
+Project-specific subagents live in `.opencode/agents/`:
+
 - `architect` - planning, architecture, and workspace boundary decisions
 - `code-reviewer` - read-only change review
 - `testing` - Vitest and Playwright guidance
