@@ -133,6 +133,8 @@ cd android && ./gradlew assembleDebug      # Android debug APK build
 ## Working In This Codebase
 
 Always read the relevant source files before making changes. Do not suggest or apply modifications based on assumptions.
+Check affected callers and workspace boundaries before editing.
+Before finishing code changes, run `npm run typecheck`, `npm run lint:check`, and `npm run test`.
 
 When adding or removing apps, libraries, routes, build scripts, or runtime requirements, keep all of the following in sync:
 
@@ -227,6 +229,7 @@ Scopes: `client`, `server`, `login`, `health`, `e2e`, `components`, `services`, 
 - Each server route `*-api.ts` registrar must register exactly one HTTP operation. Different methods on the same path use separate files; plugin registrars such as `docs-api.ts` are exempt.
 - User-visible template text should use `NgxSignalTranslateService.translate()` from computed signals on a
   protected `translations` property. Keep the injected service private.
+- Add new user-visible strings to the relevant app's `public/i18n/en.json` and run `npm run sort-i18n`.
 - New interactive and landmark elements should include stable `data-test-id` attributes for Playwright.
 
 ## Architecture Constraints
